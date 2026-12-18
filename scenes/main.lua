@@ -1,6 +1,7 @@
 require("globals")
 local pprint = require("lib.pprint")
 local skyscraper = require("lib.skyscraper")
+local rom_paths = require("lib.rom_paths")
 local log = require("lib.log")
 local scenes = require("lib.scenes")
 local sound = require("lib.sound")
@@ -465,6 +466,8 @@ local function scrape_platforms()
     state.failed_tasks = {}
     state.queued_games = {}
     state.tasks_in_progress = {}
+    state.completed_sources = {}
+    state.include_files = {}
     state.platform_context = {}
     state.pending_platforms = 0
     game_file_map = {}
@@ -554,17 +557,15 @@ local function scrape_platforms()
 
         -- Iterate over ROMs
         table.sort(roms)
-        local seen_titles = {}
+        local seen_sources = {}
         local fetch_rom_files = {}
         for _, rom in ipairs(roms) do
             -- Get the title without extension
             local game_title = utils.get_filename(rom)
 
-            -- Skip duplicate title already processed
-            if seen_titles[game_title] then
-                goto continue_rom
-            end
-            seen_titles[game_title] = true
+            local source_path = rom_paths.source(platform_path, rom)
+            if seen_sources[source_path] then goto continue_rom end
+            seen_sources[source_path] = true
 
             -- Identify which media types we actually need to scrape for this game
             local missing_in_catalogue = {}
@@ -591,11 +592,9 @@ local function scrape_platforms()
 
             -- Check if game requires online fetch
             local pea_key = utils.normalize_platform(dest)
-            local rom_lower = rom:lower()
-            local platform_cache = artwork.cached_game_ids[pea_key]
-            
-            -- Check for game in cache by path or filename
-            local cached_res = platform_cache and (platform_cache[rom_lower] or platform_cache[rom_lower:match("([^/]+)$")])
+            local platform_cache = artwork.cached_source_ids[pea_key]
+            -- A title or basename hit is not evidence that this physical ROM was cached.
+            local cached_res = platform_cache and platform_cache[source_path]
 
             local videos_enabled = artwork.is_videos_enabled()
             local manuals_enabled = artwork.is_manuals_enabled()
@@ -607,39 +606,25 @@ local function scrape_platforms()
                 force_refresh = force_refresh or refresh
             end
 
-            -- Save in reference map
-            if game_file_map[dest] == nil then
-                game_file_map[dest] = {}
-            end
-            if game_title then
-                local entry = {
-                    file = rom,
-                    input_folder = src
-                }
-                game_file_map[dest][game_title] = entry
-                local name_only = utils.get_filename_from_path(rom)
-                if name_only and name_only ~= game_title then
-                    game_file_map[dest][name_only] = entry
-                end
-            end
+            local entry = {
+                title = game_title, game_file = rom, filename = rom,
+                source_path = source_path, platform_path = platform_path,
+                input_folder = src, platform = dest, skipped = false
+            }
+            game_file_map[source_path] = entry
             state.tasks = state.tasks + 1
-            table.insert(game_list, game_title)
+            table.insert(game_list, entry)
 
             ::continue_rom::
         end
 
-        -- Queue all platform games for generation phase
-        for i = 1, #game_list do
-            table.insert(state.queued_games, {
-                title = game_list[i],
-                platform = dest,
-                input_folder = src,
-                skipped = false
-            })
+        -- Retain the original discovered source through both phases.
+        for _, entry in ipairs(game_list) do
+            table.insert(state.queued_games, entry)
         end
 
         if uncached_games and not offline_mode then
-            state.platform_context[dest] = {
+            state.platform_context[platform_path] = {
                 games = game_list, -- Sorted game titles matching execution order
                 source = src,
                 last_seen_game = nil,
@@ -647,15 +632,13 @@ local function scrape_platforms()
             }
             state.pending_platforms = state.pending_platforms + 1
 
-            local fetch_file = nil
-            if #fetch_rom_files > 0 then
-                local safe_src = src:gsub("[^%w_]", "_")
-                fetch_file = string.format("/tmp/scrappy_fetch_%s.txt", safe_src)
-                local content = table.concat(fetch_rom_files, "\n")
-                nativefs.write(fetch_file, content)
+            local fetch_file, err = rom_paths.create_include(fetch_rom_files)
+            if fetch_file then
+                state.include_files[fetch_file] = true
+                skyscraper.fetch_artwork(platform_path, src, dest, nil, fetch_file, force_refresh, fetch_rom_files)
+            else
+                channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), loading = false})
             end
-
-            skyscraper.fetch_artwork(platform_path, src, dest, nil, fetch_file, force_refresh)
         else
             print("ALL GAMES ARE CACHED FOR " .. src)
         end
@@ -869,6 +852,8 @@ local function halt_scraping()
 
     -- Restart threads to ensure clean state
     skyscraper.restart_threads()
+    for name in pairs(state.include_files or {}) do os.remove(name) end
+    state.include_files = {}
 
     state.scraping = false
     state.loading = false
@@ -913,82 +898,22 @@ function start_generation_phase()
         ui_progress_bar:setProgress((state.total - state.tasks) / state.total)
     end
 
-    -- Group games by platform AND input_folder so subfolders generate artwork correctly
-    local platforms = {}
-    for _, game_info in ipairs(state.queued_games) do
-        local platform = game_info.platform
-        local input_folder = game_info.input_folder or platform
-        local group_key = platform .. "::" .. tostring(input_folder)
-        local title = game_info.title or game_info.game
-        
-        -- Get game filename
-        local game_file = game_info.game_file
-        if not game_file and title and game_file_map[platform] and game_file_map[platform][title] then
-            game_file = game_file_map[platform][title].file
-        end
-
-        if game_file then
-            if not platforms[group_key] then
-                platforms[group_key] = {
-                    platform = platform,
-                    input_folder = input_folder,
-                    games = {}
-                }
-            end
-            table.insert(platforms[group_key].games, game_file)
+    -- A generation request has exactly one source. Parallel workers remain;
+    -- the single-ROM include prevents a display title from ambiguously identifying
+    -- two members of the same batch. Its reserved filename is also the task ID.
+    for _, entry in ipairs(state.queued_games) do
+        local include_file, err = rom_paths.create_include({entry.filename})
+        if include_file then
+            state.include_files[include_file] = true
+            channels.SKYSCRAPER_GAME_QUEUE:push({
+                game = entry.filename, filename = entry.filename,
+                source_path = entry.source_path, platform = entry.platform,
+                input_folder = entry.input_folder, platform_path = entry.platform_path,
+                include_file = include_file, task_id = include_file, skipped = false
+            })
         else
-            print(string.format("Warning: ROM filename not found for game: %s on platform: %s", tostring(title), tostring(platform)))
-        end
-    end
-
-    -- Split games per platform/subfolder into chunks and queue them
-    local num_workers = skyscraper.get_gen_thread_count() or 1
-    for group_key, info in pairs(platforms) do
-        local platform = info.platform
-        local games = info.games
-        local total_games = #games
-        local input_folder = info.input_folder
-        local platform_path = user_config:get_platform_path(input_folder)
-
-        if total_games > 0 and platform_path then
-            local actual_chunks = math.min(num_workers, total_games)
-            local chunk_size = math.ceil(total_games / actual_chunks)
-
-            for chunk_id = 1, actual_chunks do
-                local start_idx = (chunk_id - 1) * chunk_size + 1
-                local end_idx = math.min(chunk_id * chunk_size, total_games)
-
-                local chunk_games = {}
-                for j = start_idx, end_idx do
-                    table.insert(chunk_games, games[j])
-                end
-
-                -- Write the chunk to a temporary file
-                local safe_group = (platform .. "_" .. tostring(input_folder)):gsub("[^%w_]", "_")
-                local temp_file = string.format("/tmp/scrappy_chunk_%s_%d.txt", safe_group, chunk_id)
-                local f = io.open(temp_file, "w")
-                if f then
-                    for _, file_name in ipairs(chunk_games) do
-                        f:write(file_name .. "\n")
-                    end
-                    f:close()
-
-                    print(string.format("Queueing platform %s (%s) chunk %d (%d games) via include list %s", platform, input_folder, chunk_id, #chunk_games, temp_file))
-                    channels.SKYSCRAPER_GAME_QUEUE:push({
-                        game = "chunk-" .. chunk_id,
-                        platform = platform,
-                        input_folder = input_folder,
-                        platform_path = platform_path,
-                        include_file = temp_file,
-                        skipped = false
-                    })
-                else
-                    log.write("Failed to create temporary chunk file: " .. temp_file)
-                    print("Error writing to temporary file: " .. temp_file)
-                end
-            end
-        else
-            print(string.format("No games or invalid platform path for platform %s", tostring(platform)))
+            channels.SKYSCRAPER_OUTPUT:push({title = entry.title, platform = entry.platform,
+                source_path = entry.source_path, success = false, log = tostring(err)})
         end
     end
 
@@ -1117,6 +1042,7 @@ local function update_state(t)
         -- Check if this is a fetch completion message
         local completed_platform = t.log:match("%[fetch%] Platform (.-) completed")
         if completed_platform then
+            if t.include_file and state.include_files then state.include_files[t.include_file] = nil end
             state.pending_platforms = math.max(0, state.pending_platforms - 1)
             print(string.format("Platform fetch completed. Pending: %d", state.pending_platforms))
 
@@ -1127,6 +1053,10 @@ local function update_state(t)
         end
     end
     if t.title then
+        if t.source_path and state.completed_sources then
+            if state.completed_sources[t.source_path] then return end
+            state.completed_sources[t.source_path] = true
+        end
         state.loading = false
         -- Menu UI elements
         local ui_platform, ui_game = scraping_window ^ "platform", scraping_window ^ "game"
@@ -1174,7 +1104,7 @@ local function update_state(t)
                 -- Copy game artwork
                 artwork.copy_to_catalogue(t.platform, t.title)
             elseif not t.success then
-                add_failed_task(t.title)
+                add_failed_task(t.source_path or t.title)
             end
 
             -- Update UI
@@ -1728,65 +1658,23 @@ local function process_game_queue()
         end
 
         if finished_signal.finished then
-            -- Find and remove the finished task by matching game_file and platform
-            local found = false
             for i, task in ipairs(state.tasks_in_progress) do
-                if task.game_file == finished_signal.game and task.platform == finished_signal.platform then
-                    print(string.format("Finished task \"%s\" on platform %s", task.game_file, task.platform))
-                    -- Clean up temporary chunk file if applicable
-                    if task.include_file then
-                        os.remove(task.include_file)
-                        print("Removed temporary chunk file: " .. task.include_file)
-                    elseif task.game_file:sub(1, 6) == "chunk-" then
-                        local temp_file = string.format("/tmp/scrappy_chunk_%s_%s.txt", task.platform, task.game_file:sub(7))
-                        os.remove(temp_file)
-                        print("Removed temporary chunk file: " .. temp_file)
-                    end
-                    table.remove(state.tasks_in_progress, i)
-                    found = true
+                if finished_signal.task_id and task.task_id == finished_signal.task_id then
+                    task.worker_finished = true
                     break
                 end
             end
+        end
+    end
 
-            -- Fallback: if no exact match found but we have tasks for this platform, remove the oldest one
-            -- This prevents stuck states when game file names don't match exactly
-            if not found and #state.tasks_in_progress > 0 then
-                for i, task in ipairs(state.tasks_in_progress) do
-                    if task.platform == finished_signal.platform then
-                        print(string.format("Fallback: removing task \"%s\" on platform %s (signal game: %s)",
-                            task.game_file, task.platform, finished_signal.game or "nil"))
-                        -- Clean up temporary chunk file if applicable
-                        if task.include_file then
-                            os.remove(task.include_file)
-                            print("Removed temporary chunk file (fallback): " .. task.include_file)
-                        elseif task.game_file:sub(1, 6) == "chunk-" then
-                            local temp_file = string.format("/tmp/scrappy_chunk_%s_%s.txt", task.platform, task.game_file:sub(7))
-                            os.remove(temp_file)
-                            print("Removed temporary chunk file (fallback): " .. temp_file)
-                        end
-                        table.remove(state.tasks_in_progress, i)
-                        found = true
-                        break
-                    end
-                end
+    for i = #state.tasks_in_progress, 1, -1 do
+        local task = state.tasks_in_progress[i]
+        if task.worker_finished and state.completed_sources and state.completed_sources[task.source_path] then
+            if task.include_file then
+                os.remove(task.include_file)
+                state.include_files[task.include_file] = nil
             end
-
-            -- Last resort: just remove the oldest task to prevent permanent stuck state
-            if not found and #state.tasks_in_progress > 0 then
-                local task = state.tasks_in_progress[1]
-                print(string.format("Last resort: removing oldest task \"%s\"",
-                    task.game_file or "unknown"))
-                -- Clean up temporary chunk file if applicable
-                if task.include_file then
-                    os.remove(task.include_file)
-                    print("Removed temporary chunk file (last resort): " .. task.include_file)
-                elseif task.game_file and task.game_file:sub(1, 6) == "chunk-" then
-                    local temp_file = string.format("/tmp/scrappy_chunk_%s_%s.txt", task.platform, task.game_file:sub(7))
-                    os.remove(temp_file)
-                    print("Removed temporary chunk file (last resort): " .. temp_file)
-                end
-                table.remove(state.tasks_in_progress, 1)
-            end
+            table.remove(state.tasks_in_progress, i)
         end
     end
 
@@ -1832,78 +1720,34 @@ local function process_game_queue()
                 ui_source.text = "Source: Local"
             end
         end
-        if skipped then
-            if state.fetch_phase then
-                add_failed_task(game)
-            else
-                update_state({
-                    title = game,
-                    platform = platform,
-                    success = false
-                })
-            end
-            print("Skipping game " .. game)
-            -- continue to next item in loop
-        else
-            local platform_path = input_folder and user_config:get_platform_path(input_folder) or nil
-            if not input_folder or not platform_path then
-                log.write("No valid platform found")
-                -- Send finished signal to prevent blocking
-                channels.SKYSCRAPER_GEN_OUTPUT:push({
-                    finished = true
-                })
-                -- continue
-            elseif game:sub(1, 6) == "chunk-" then
-                local chunk_id = game:sub(7)
-                print(string.format("Processing queued chunk %s for platform %s", chunk_id, platform))
+        if state.fetch_phase then
+            if skipped then add_failed_task(ready.source_path or game) end
+            log.write(string.format("Fetched: %s", ready.source_path or game))
+        elseif ready.task_id and ready.include_file and ready.source_path then
+            local entry = game_file_map[ready.source_path]
+            if entry then
+                local catalogue_title = utils.get_filename_from_path(entry.filename)
+                local collision = false
+                for _, task in ipairs(state.tasks_in_progress) do
+                    if utils.normalize_platform(task.platform) == utils.normalize_platform(platform)
+                        and task.catalogue_title == catalogue_title then
+                        collision = true
+                        break
+                    end
+                end
+                if collision then
+                    channels.SKYSCRAPER_GAME_QUEUE:push(ready)
+                    break
+                end
                 table.insert(state.tasks_in_progress, {
-                    game_file = game,
-                    started_at = love.timer.getTime(),
-                    title = "Chunk " .. chunk_id,
-                    platform = platform,
-                    input_folder = input_folder,
-                    include_file = ready.include_file
+                    catalogue_title = catalogue_title,
+                    task_id = ready.task_id, source_path = ready.source_path,
+                    game_file = ready.filename, title = entry.title,
+                    platform = platform, input_folder = input_folder,
+                    started_at = love.timer.getTime(), include_file = ready.include_file
                 })
-                print(string.format("Task in progress: %s (Total concurrent: %d)", game,
-                    #state.tasks_in_progress))
-                skyscraper.update_artwork_chunk(platform_path, ready.include_file, input_folder, platform,
-                    templates[current_template], chunk_id)
-            elseif game_file_map[platform] and (game_file_map[platform][game] or game_file_map[platform][utils.get_filename_from_path(game)]) then
-                local game_info = game_file_map[platform][game] or game_file_map[platform][utils.get_filename_from_path(game)]
-                local game_file = game_info.file
-                -- Use stored input folder if available
-                if not input_folder then
-                    input_folder = game_info.input_folder
-                end
-
-                -- Two-phase logic: log during fetch, process during generation
-                if state.fetch_phase then
-                    -- Fetch phase: log progress
-                    print(string.format("Fetched: %s/%s", platform, game))
-                else
-                    -- GENERATION PHASE: process immediately
-                    print(string.format("Processing queued game: %s/%s", platform, game))
-                    table.insert(state.tasks_in_progress, {
-                        game_file = game_file,
-                        started_at = love.timer.getTime(),
-                        title = game,
-                        platform = platform,
-                        input_folder = input_folder
-                    })
-                    print(string.format("Task in progress: %s (Total concurrent: %d)", game_file,
-                        #state.tasks_in_progress))
-                    skyscraper.update_artwork(platform_path, game_file, input_folder, platform,
-                        templates[current_template])
-                end
-            else
-                log.write(string.format("Game file not found in map for %s on platform %s", game, platform))
-                -- Send finished signal to prevent blocking
-                channels.SKYSCRAPER_GEN_OUTPUT:push({
-                    finished = true
-                })
-                -- Do NOT call update_state here - this game was never added to state.tasks
-                -- Filtered out by scrape options
-                print(string.format("Skipping game %s (not in game_file_map, likely filtered)", game))
+                skyscraper.update_artwork_chunk(ready.platform_path, ready.include_file,
+                    input_folder, platform, templates[current_template], ready.task_id, ready.filename)
             end
         end
     end

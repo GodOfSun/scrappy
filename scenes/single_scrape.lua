@@ -1,6 +1,7 @@
 local scenes = require("lib.scenes")
 local sound = require("lib.sound")
 local skyscraper = require("lib.skyscraper")
+local rom_paths = require("lib.rom_paths")
 local pprint = require("lib.pprint")
 local log = require("lib.log")
 local channels = require("lib.backend.channels")
@@ -796,9 +797,9 @@ local function process_fetched_game()
         end
         local script_path = WORK_DIR .. "/scripts/clear_local_cache.py"
         if last_selected_rom and nativefs.getInfo(script_path) then
-            local rom_escaped = last_selected_rom:gsub('\\', '\\\\'):gsub('"', '\\"')
-            os.execute(string.format('python3 "%s" --cache "%s" --platform "%s" --rom "%s" 2>/dev/null',
-                script_path, cache_path, t.platform, rom_escaped))
+            os.execute(string.format('python3 %s --cache %s --platform %s --rom %s 2>/dev/null',
+                rom_paths.quote(script_path), rom_paths.quote(cache_path), rom_paths.quote(t.platform),
+                rom_paths.quote(last_selected_rom)))
         end
 
         -- For IGDB, patch localized cover in cache before template generation.

@@ -1,6 +1,7 @@
 require("globals")
 local socket = require("socket")
 local parser = require("lib.parser")
+local rom_paths = require("lib.rom_paths")
 local log = require("lib.log")
 local channels = require("lib.backend.channels")
 local utils = require("helpers.utils")
@@ -29,7 +30,16 @@ while true do
     local current_platform = input_data.platform
     local game = utils.get_filename(input_data.game)
     local original_game = input_data.game -- Keep original for rename tracking
-    local input_folder = input_data.input_folder -- Needed for rename
+    local input_folder = input_data.input_folder
+    local function finish()
+        channels.SKYSCRAPER_GEN_OUTPUT:push({finished = true, game = original_game,
+            platform = current_platform, task_id = input_data.task_id, source_path = input_data.source_path})
+    end
+    local function publish(title, success, err)
+        channels.SKYSCRAPER_OUTPUT:push({title = title, platform = current_platform,
+            success = success, error = err, original_filename = input_data.filename or original_game,
+            source_path = input_data.source_path, task_id = input_data.task_id, input_folder = input_folder})
+    end
 
     channels.SKYSCRAPER_OUTPUT:push({
         log = string.format("[gen] Queued \"%s\"", game)
@@ -49,11 +59,7 @@ while true do
         channels.SKYSCRAPER_OUTPUT:push({
             error = "Failed to run Skyscraper"
         })
-        channels.SKYSCRAPER_GEN_OUTPUT:push({
-            finished = true,
-            game = game,
-            platform = current_platform
-        })
+        finish()
         goto continue
     end
 
@@ -63,6 +69,7 @@ while true do
 
     local parsed = false
     local sent_title = false
+    local result_title, result_skipped
     local had_error = false
     local aborted = false
     local last_output_time = socket.gettime()
@@ -83,11 +90,7 @@ while true do
             end
             -- Kill any Skyscraper processes
             os.execute("killall -9 Skyscraper Skyscraper.aarch64 2>/dev/null")
-            channels.SKYSCRAPER_GEN_OUTPUT:push({
-                finished = true,
-                game = game,
-                platform = current_platform
-            })
+            finish()
             goto continue
         end
 
@@ -100,49 +103,27 @@ while true do
             log.write(line, "skyscraper")
         end
         local res, error, skipped, rtype = parser.parse(line)
+        if input_data.source_path and rom_paths.is_path_rejection(line) then
+            error = rom_paths.describe_rejection(input_data.source_path, line)
+            res, skipped, rtype = nil, true, nil
+        end
         if res ~= nil or error then
             parsed = true
         end
         if res ~= nil and rtype == "game" then
-            pprint({
-                title = res,
-                platform = current_platform,
-                success = not skipped,
-                error = error,
-                original_filename = game,
-                input_folder = input_folder
-            })
-            channels.SKYSCRAPER_OUTPUT:push({
-                title = res,
-                platform = current_platform,
-                success = not skipped,
-                error = error,
-                original_filename = game,
-                input_folder = input_folder
-            })
+            result_title, result_skipped = res, skipped
+            if not input_data.source_path then publish(res, not skipped) end
             sent_title = true
         end
 
         if error ~= nil and error ~= "" then
             log.write("ERROR: " .. error, "skyscraper")
-            -- Include title to track task completion
-            channels.SKYSCRAPER_OUTPUT:push({
-                title = game,
-                platform = current_platform,
-                success = false,
-                error = error,
-                original_filename = game,
-                input_folder = input_folder
-            })
+            publish(game, false, error)
             had_error = true
             if output then
                 output:close()
             end
-            channels.SKYSCRAPER_GEN_OUTPUT:push({
-                finished = true,
-                game = original_game,
-                platform = current_platform
-            })
+            finish()
             goto continue
         end
     end
@@ -150,19 +131,12 @@ while true do
         output:close()
     end
 
-    -- Always emit a final result if no title was sent during parsing
-    if not sent_title then
-        if not parsed then
-            log.write(string.format("Failed to parse Skyscraper output for %s", game))
-        end
-        channels.SKYSCRAPER_OUTPUT:push({
-            title = game,
-            platform = current_platform,
-            error = aborted and "Operation aborted" or ((not parsed) and "Failed to parse Skyscraper output" or nil),
-            success = (not had_error) and (not aborted),
-            original_filename = game,
-            input_folder = input_folder
-        })
+    -- One result per invocation, so a processing line cannot complete the task twice.
+    if sent_title then
+        if input_data.source_path then publish(result_title, not result_skipped and not had_error and not aborted) end
+    else
+        if not parsed then log.write(string.format("Failed to parse Skyscraper output for %s", game)) end
+        publish(game, false, aborted and "Operation aborted" or nil)
     end
 
     -- channels.SKYSCRAPER_OUTPUT:push({ command_finished = true })
@@ -180,11 +154,7 @@ while true do
         end
     end
 
-    channels.SKYSCRAPER_GEN_OUTPUT:push({
-        finished = true,
-        game = original_game,
-        platform = current_platform
-    })
+    finish()
 end
 
 function love.threaderror(thread, errorstr)

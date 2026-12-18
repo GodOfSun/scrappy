@@ -29,6 +29,7 @@ local function escape_shell_arg(arg)
 end
 
 require("globals")
+local rom_paths = require("lib.rom_paths")
 
 local json = require("lib.json")
 local log = require("lib.log")
@@ -344,21 +345,21 @@ local function generate_command(config)
         command = string.format('%s --verbosity 1 --stderr', command)
     end
     if config.use_config then
-        command = string.format('%s -c "%s"', command, skyscraper.config_path)
+        command = string.format('%s -c %s', command, rom_paths.quote(skyscraper.config_path))
     else
         command = string.format('%s -c /dev/null', command)
     end
     if config.cache then
-        command = string.format('%s -d "%s"', command, config.cache)
+        command = string.format('%s -d %s', command, rom_paths.quote(config.cache))
     end
     if config.input then
-        command = string.format('%s -i "%s"', command, config.input)
+        command = string.format('%s -i %s', command, rom_paths.quote(config.input))
     end
     if config.include_from then
-        command = string.format('%s --includefrom "%s"', command, config.include_from)
+        command = string.format('%s --includefrom %s', command, rom_paths.quote(config.include_from))
     end
     if config.artwork then
-        command = string.format('%s -a "%s"', command, config.artwork)
+        command = string.format('%s -a %s', command, rom_paths.quote(config.artwork))
     end
     if config.flags and next(config.flags) then
         command = string.format('%s --flags %s', command, table.concat(config.flags, ","))
@@ -376,15 +377,14 @@ local function generate_command(config)
     end
     -- Add startat flag for resuming
     if config.start_at then
-        local escaped_start = escape_shell_arg(config.start_at)
-        command = string.format('%s --startat "%s"', command, escaped_start)
+        command = string.format('%s --startat %s', command, rom_paths.quote(config.start_at))
     end
     -- Force regeneration of media even if it already exists
     if config.refresh then
         command = string.format('%s --refresh', command)
     end
     if config.output then
-        command = string.format('%s -o "%s"', command, config.output)
+        command = string.format('%s -o %s', command, rom_paths.quote(config.output))
     end
 
     -- Use 'pegasus' frontend for simpler gamelist generation
@@ -399,8 +399,7 @@ local function generate_command(config)
 
     -- Pass the ROM filename as a single positional argument at the end
     if config.rom then
-        local escaped_rom = escape_shell_arg(config.rom)
-        command = string.format('%s "%s"', command, escaped_rom)
+        command = string.format('%s %s', command, rom_paths.positional(config.input, config.rom))
     end
 
     -- Log the command for debugging
@@ -408,26 +407,17 @@ local function generate_command(config)
     return command
 end
 
-function skyscraper.run(command, input_folder, platform, op, game)
-    platform = platform or "none"
-    op = op or "generate"
-    game = game or "none"
-    if op == "generate" then
-        push_gen_command({
-            command = skyscraper.base_command .. command,
-            platform = platform,
-            op = op,
-            game = game,
-            input_folder = input_folder
-        })
+function skyscraper.run(command, input_folder, platform, op, game, metadata)
+    local payload = metadata or {}
+    payload.command = skyscraper.base_command .. command
+    payload.platform = platform or "none"
+    payload.op = op or "generate"
+    payload.game = game or "none"
+    payload.input_folder = input_folder
+    if payload.op == "generate" then
+        push_gen_command(payload)
     else
-        push_cache_command({
-            command = skyscraper.base_command .. command,
-            platform = platform,
-            op = op,
-            game = game,
-            input_folder = input_folder
-        })
+        push_cache_command(payload)
     end
 end
 
@@ -483,7 +473,7 @@ local function append_enabled_media_flags(flags)
     end
 end
 
-function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh)
+function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames)
     local flags = {"unattend"}
     if not refresh then
         table.insert(flags, "onlymissing")
@@ -497,10 +487,14 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
         module = get_default_module_for(platform),
         flags = flags,
         start_at = start_at,
-        include_from = include_from,
+        -- Known single-ROM tasks use literal positional arguments in the worker.
+        -- Keep the include file only as the unique batch manifest and cleanup token.
+        include_from = not filenames and include_from or nil,
         refresh = refresh
     })
-    skyscraper.run(command, input_folder, platform, "update")
+    skyscraper.run(command, input_folder, platform, "update", nil, {
+        rom_path = rom_path, include_file = include_from, filenames = filenames
+    })
 end
 
 function skyscraper.update_artwork(rom_path, rom, input_folder, platform, artwork)
@@ -513,20 +507,28 @@ function skyscraper.update_artwork(rom_path, rom, input_folder, platform, artwor
         rom = rom,
         refresh = true
     })
-    skyscraper.run(update_command, input_folder, platform, "generate", rom)
+    skyscraper.run(update_command, input_folder, platform, "generate", rom, {
+        source_path = rom_paths.source(rom_path, rom), filename = rom
+    })
 end
 
-function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id)
+function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id, filename)
     local artwork = WORK_DIR .. "/templates/" .. artwork .. ".xml"
 
     local update_command = generate_command({
         platform = platform,
         input = rom_path,
         artwork = artwork,
-        include_from = include_file,
+        -- Skyscraper 3.21.2 collapses adjacent spaces in --includefrom.
+        -- The filename is known for production single-ROM chunks, so use argv instead.
+        include_from = not filename and include_file or nil,
+        rom = filename,
         refresh = true
     })
-    skyscraper.run(update_command, input_folder, platform, "generate", "chunk-" .. chunk_id)
+    skyscraper.run(update_command, input_folder, platform, "generate", filename or ("chunk-" .. chunk_id), {
+        task_id = chunk_id, include_file = include_file, filename = filename,
+        source_path = filename and rom_paths.source(rom_path, filename) or nil
+    })
 end
 
 function skyscraper.fetch_single(rom_path, rom, input_folder, platform, flags, query)
@@ -543,7 +545,7 @@ function skyscraper.fetch_single(rom_path, rom, input_folder, platform, flags, q
         query = query, -- Custom search query for refine search
         refresh = true  -- Force refresh to fetch newly enabled resource types
     })
-    skyscraper.run(fetch_command, input_folder, platform, "fetch", rom)
+    skyscraper.run(fetch_command, input_folder, platform, "fetch", rom, {rom_path = rom_path})
 end
 
 function skyscraper.custom_import(rom_path, platform)

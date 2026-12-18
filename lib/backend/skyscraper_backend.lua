@@ -1,5 +1,6 @@
 require("globals")
 local parser = require("lib.parser")
+local rom_paths = require("lib.rom_paths")
 local log = require("lib.log")
 local channels = require("lib.backend.channels")
 local pprint = require("lib.pprint")
@@ -37,16 +38,17 @@ local function log_version(output)
     end
 end
 
-local function emit_ready(game, platform, input_folder, skipped)
+local function emit_ready(game, platform, input_folder, skipped, rom_path, filename, task_id)
     channels.SKYSCRAPER_GAME_QUEUE:push({
         game = game,
         platform = platform,
         input_folder = input_folder,
-        skipped = skipped
+        skipped = skipped, filename = filename, task_id = task_id,
+        source_path = rom_path and filename and rom_paths.source(rom_path, filename) or nil
     })
 end
 
-local function run_fetch_command(cmd, current_platform, input_folder, op, game_override, idx, total_games)
+local function run_fetch_command(cmd, current_platform, input_folder, op, game_override, idx, total_games, rom_path, task_id)
     local stderr_to_stdout = " 2>&1"
     local output = io.popen("nice -n 19 " .. cmd .. stderr_to_stdout)
     if not output then
@@ -65,6 +67,8 @@ local function run_fetch_command(cmd, current_platform, input_folder, op, game_o
     local aborted = false
     local line_count = 0
     local games_emitted = 0
+    local known_game = game_override and game_override ~= "none" and rom_path ~= nil
+    local result_title, result_skipped
 
     for line in output:lines() do
         line_count = line_count + 1
@@ -146,6 +150,10 @@ local function run_fetch_command(cmd, current_platform, input_folder, op, game_o
         end
 
         local res, error, skipped, rtype = parser.parse(line)
+        if known_game and rom_paths.is_path_rejection(line) then
+            error = rom_paths.describe_rejection(rom_paths.source(rom_path, game_override), line)
+            res, skipped, rtype = nil, true, nil
+        end
         if res ~= nil or error then
             parsed = true
         end
@@ -158,7 +166,11 @@ local function run_fetch_command(cmd, current_platform, input_folder, op, game_o
             end
             if rtype == "game" then
                 games_emitted = games_emitted + 1
-                emit_ready(res, current_platform, input_folder, skipped)
+                if known_game then
+                    result_title, result_skipped = res, skipped
+                else
+                    emit_ready(res, current_platform, input_folder, skipped)
+                end
             end
         end
 
@@ -190,7 +202,11 @@ local function run_fetch_command(cmd, current_platform, input_folder, op, game_o
     -- For single-game scrape runs, if process ended without emitting a game result,
     -- emit a skipped event so UI/state does not hang indefinitely.
     local game_name = game_override
-    if game_name and game_name ~= "none" and games_emitted == 0 and not aborted then
+    if known_game and not aborted then
+        emit_ready(result_title or game_name, current_platform, input_folder,
+            fatal_error or retriable_error or not result_title or result_skipped,
+            rom_path, game_name, task_id)
+    elseif game_name and game_name ~= "none" and games_emitted == 0 and not aborted then
         emit_ready(game_name, current_platform, input_folder, true)
     end
 
@@ -255,27 +271,14 @@ while true do
                 log_version(lines)
             end
         else
-            -- Check if include_from file is provided with multiple ROMs to scrape
-            local include_file = command:match('%-%-includefrom "([^"]+)"')
-            local rom_list = {}
-            if include_file then
-                local f = io.open(include_file, "r")
-                if f then
-                    for rom_line in f:lines() do
-                        rom_line = rom_line:gsub("^%s*(.-)%s*$", "%1")
-                        if rom_line ~= "" then
-                            table.insert(rom_list, rom_line)
-                        end
-                    end
-                    f:close()
-                end
-            end
+            -- The sender supplies the literal list as data; do not parse shell text or trim ROM names.
+            local include_file = input_data.include_file
+            local rom_list = input_data.filenames or {}
 
             local aborted = false
 
-            if #rom_list > 1 then
+            if #rom_list > 0 then
                 log.write(string.format("[fetch] Auto-saving DB per game for %d games in platform '%s'", #rom_list, current_platform or "none"))
-                local temp_single_include = "/tmp/scrappy_fetch_single_game.txt"
                 local all_completed = true
 
                 for idx, single_rom in ipairs(rom_list) do
@@ -298,19 +301,13 @@ while true do
                         break
                     end
 
-                    -- Write single ROM to temporary include file
-                    local sf = io.open(temp_single_include, "w")
-                    if sf then
-                        sf:write(single_rom .. "\n")
-                        sf:close()
-                    end
-
-                    -- Replace includefrom parameter with the single-game include file
-                    local single_cmd = command:gsub('%-%-includefrom "[^"]+"', string.format('--includefrom "%s"', temp_single_include))
-
+                    -- Verified on RG35XX: positional arguments retain adjacent spaces,
+                    -- unlike --includefrom. Never reconstruct names from the engine output.
+                    local single_cmd = command .. " " .. rom_paths.positional(input_data.rom_path, single_rom)
+                    local task_id = include_file and (include_file .. ":" .. idx) or nil
                     local success, was_aborted, was_fatal, was_retriable = run_fetch_command(
-                        single_cmd, current_platform, input_folder, op, single_rom, idx, #rom_list
-                    )
+                        single_cmd, current_platform, input_folder, op, single_rom, idx, #rom_list,
+                        input_data.rom_path, task_id)
 
                     if was_aborted then
                         aborted = true
@@ -319,22 +316,26 @@ while true do
                     end
                 end
 
-                pcall(os.remove, temp_single_include)
+                if include_file then os.remove(include_file) end
 
                 if current_platform and not aborted and all_completed then
                     channels.SKYSCRAPER_OUTPUT:push({
-                        log = string.format("[fetch] Platform %s completed", current_platform)
+                        log = string.format("[fetch] Platform %s completed", current_platform),
+                        include_file = include_file
                     })
                 end
             else
                 -- Single game or non-includefrom command: run directly
                 local success, was_aborted, was_fatal, was_retriable = run_fetch_command(
-                    command, current_platform, input_folder, op, input_data.game, 1, 1
+                    command, current_platform, input_folder, op, rom_list[1] or input_data.game, 1, 1,
+                    input_data.rom_path, include_file
                 )
+                if include_file then os.remove(include_file) end
 
                 if current_platform and not was_aborted and not was_fatal then
                     channels.SKYSCRAPER_OUTPUT:push({
-                        log = string.format("[fetch] Platform %s completed", current_platform)
+                        log = string.format("[fetch] Platform %s completed", current_platform),
+                        include_file = include_file
                     })
                 end
             end

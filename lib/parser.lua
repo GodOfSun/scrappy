@@ -1,6 +1,7 @@
 require("globals")
 
 local parser = {}
+local rom_paths = require("lib.rom_paths")
 local line_patterns = {"found!", "Skipping game", "not found", "match too low", "No entries to scrape...", "Processing", "completed", "generated", "Saved"}
 local game_title_patterns = {
     FOUND = "Game '(.-)' found!",
@@ -28,6 +29,7 @@ local return_types = {
   - A string indicating the return type
 --]]
 function parser.parse(line)
+    if rom_paths.is_path_rejection(line) then return nil, line, true, return_types.LOG end
     local game_pattern = "'([^']*'.-)'"
     local line_match = nil
 

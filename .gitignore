@@ -13,3 +13,5 @@ docker/Qt*
 __pycache__
 
 build/
+/.agents/
+/.idea/

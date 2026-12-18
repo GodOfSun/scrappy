@@ -326,28 +326,28 @@ function user_config:load_platforms()
         return platforms, contains_files
     end
 
-    -- Scan ALL rom roots and merge, tracking which root each platform came from
-    local platforms = {}
-    local platform_to_root = {} -- maps relative platform path -> absolute rom root
-    local seen_leaf = {}        -- dedup by leaf folder name across cards
-
-    for _, roms_root in ipairs(all_rom_paths) do
-        local found = scan_directories(roms_root, nil)
-        for _, item in ipairs(found) do
-            local leaf = tostring(item):match("[^/]+$") or tostring(item)
-            if not seen_leaf[leaf] then
-                seen_leaf[leaf] = true
-                table.insert(platforms, item)
-                platform_to_root[item] = roms_root
-            else
-                log.write(string.format("Skipping duplicate platform '%s' from %s (already found on another card)", leaf, roms_root))
+    -- Keep each physical source, even when another card uses the same folder name.
+    local platforms, used_keys, seen_paths = {}, {}, {}
+    local rom_paths = require("lib.rom_paths")
+    for root_index, roms_root in ipairs(all_rom_paths) do
+        for _, item in ipairs(scan_directories(roms_root, nil)) do
+            local full_path = rom_paths.source(roms_root, item)
+            if not seen_paths[full_path] then
+                seen_paths[full_path] = true
+                local key = item
+                local suffix = 1
+                while used_keys[key] do
+                    key = string.format("%s [source %d-%d]", item, root_index, suffix)
+                    suffix = suffix + 1
+                end
+                used_keys[key] = true
+                table.insert(platforms, {relative = item, root = roms_root, key = key, path = full_path})
             end
         end
     end
-
-    -- Update rom_path to point to the correct root per platform in the loop below
+    local active_root
     local function get_rom_path_for(item)
-        return platform_to_root[item] or rom_path
+        return active_root or rom_path
     end
 
     if not platforms or next(platforms) == nil then
@@ -357,9 +357,13 @@ function user_config:load_platforms()
 
     ini.deleteSection(self.values, "platforms")
     ini.deleteSection(self.values, "platformsSelected")
+    ini.deleteSection(self.values, "platformRoots")
+    ini.deleteSection(self.values, "platformPaths")
 
     local inserted = {}
-    for _, item in ipairs(platforms) do
+    for _, source in ipairs(platforms) do
+        local item = source.relative
+        active_root = source.root
         -- Use leaf folder for core assignment
         local leaf = tostring(item):match("[^/]+$") or tostring(item)
         -- Also check parent folder for inheritance
@@ -692,7 +696,7 @@ function user_config:load_platforms()
         end
 
         -- 4. Save to config
-        local key = item
+        local key = source.key
         if not inserted[key] then
             if assignment then
                 self:insert("platforms", key, assignment)
@@ -704,6 +708,7 @@ function user_config:load_platforms()
             end
             -- Store ROM root for dual storage support
             self:insert("platformRoots", key, get_rom_path_for(item))
+            self:insert("platformPaths", key, source.path)
             inserted[key] = true
         end
     end
@@ -719,6 +724,8 @@ function user_config:get_platform_path(platform_relative)
     if not platform_relative or platform_relative == "" then
         return nil
     end
+    local stored_path = self:read("platformPaths", platform_relative)
+    if stored_path and stored_path ~= "" then return stored_path end
     local stored_root = self:read("platformRoots", platform_relative)
     if stored_root and stored_root ~= "" then
         return string.format("%s/%s", stored_root, platform_relative)

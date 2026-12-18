@@ -6,7 +6,8 @@ local muos = require("helpers.muos")
 local pprint = require("lib.pprint")
 
 local artwork = {
-    cached_game_ids = {}
+    cached_game_ids = {},
+    cached_source_ids = {}
 }
 
 local output_types = {
@@ -760,7 +761,7 @@ function artwork.copy_to_catalogue(platform, game)
 end
 
 function artwork.process_cached_by_platform(platform, cache_folder)
-    local quick_id_entries = {}
+    local quick_id_entries, exact_entries = {}, {}
     local cached_games = {}
 
     if not cache_folder then
@@ -791,7 +792,9 @@ function artwork.process_cached_by_platform(platform, cache_folder)
                 if id then
                     id = xml_decode(id)
                     -- Store by full filepath if available
-                    filepath = xml_decode(filepath):lower()
+                    local exact = xml_decode(filepath)
+                    if exact:sub(1, 1) == "/" then exact_entries[exact] = id end
+                    filepath = exact:lower()
                     quick_id_entries[filepath] = id
                     -- Also store by filename as a fallback for simple lookups
                     if filename then
@@ -831,12 +834,15 @@ function artwork.process_cached_by_platform(platform, cache_folder)
     local pea_key = normalize_platform(platform):lower() -- Normalize and lowercase platform key
     log.write(string.format("PLATFORM %s: Loaded %d cache entries (Pea key: %s)", platform, utils.table_length(quick_id_entries), pea_key))
     artwork.cached_game_ids[pea_key] = quick_id_entries
+    for source, id in pairs(exact_entries) do exact_entries[source] = cached_games[id] or {} end
+    artwork.cached_source_ids[pea_key] = exact_entries
     log.write(string.format("Cached %d game entries for platform '%s'", utils.table_length(quick_id_entries), platform))
 end
 
 function artwork.process_cached_data()
     log.write("Processing cached data")
     artwork.cached_game_ids = {}
+    artwork.cached_source_ids = {}
     local cache_folder = skyscraper_config:read("main", "cacheFolder")
     if not cache_folder then
         return

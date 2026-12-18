@@ -1,0 +1,59 @@
+# Inventário de temporários de testes no muOS (RG35XX)
+
+Registro compartilhado entre as changes do Scrappy. **Não executar limpeza enquanto houver um teste em execução ou resultados pendentes de análise.** Atualizar este inventário a cada novo envio ou execução de diagnóstico.
+
+## Inventário inicial — 18/12/2026
+
+| Caminho no RG35XX | Origem / finalidade | Situação | Ação futura |
+|---|---|---|---|
+| `/tmp/parallel_cache_probe.py` | Script de testes de concorrência | Executado, conforme saídas recebidas | Remover após os testes que dependem dele |
+| `/tmp/rom_path_probe.py` | Diagnóstico de nomes com espaços duplos; importa o script anterior | Envio e execução confirmados | Remover após validação da change `fix-rom-path-handling` |
+| `/tmp/__pycache__/parallel_cache_probe.*.pyc` | Bytecode gerado pelo import no diagnóstico de nomes | Possível; confirmar presença e nome exato | Remover somente o bytecode identificado, não a pasta inteira |
+| `/tmp/__pycache__/rom_path_probe.*.pyc` | Eventual bytecode do segundo diagnóstico | Possível; confirmar presença e nome exato | Remover somente o bytecode identificado |
+| `/mnt/sdcard/scrappy-parallel-tests/probe-990jv__2/` | Teste NEOGEO com cache isolado; logs, imagens, cópia do cache e `report.json` | Execução confirmada | Preservar relatório e evidências úteis antes da remoção |
+| `/mnt/sdcard/scrappy-parallel-tests/probe-kelffibg/` | Teste PSP (fetch) + NEOGEO (geração) com caches isolados | Execução confirmada | Preservar relatório e evidências úteis antes da remoção |
+| `/mnt/sdcard/scrappy-parallel-tests/probe-*/` | Demais execuções do teste de concorrência | Listar e validar nomes exatos | Remover apenas diretórios de testes identificados |
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-*/` | Testes de caminho literal vs. lista de inclusão, quatro casos por execução | Diretório padrão do script; execução a confirmar | Preservar `report.json` e logs úteis antes da remoção |
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-*/private-*/` | Cópia isolada de ROM, cache, mídia e configuração temporária | Limpeza automática normalmente; pode sobrar após interrupção abrupta | Remover resíduos confirmados após fim do teste; podem conter credenciais |
+| `/tmp/scrappy-probe-config-*/` | Ambiente privado de configuração do teste de concorrência | Limpeza automática normalmente; confirmar se há resíduos | Remover resíduos identificados, sem copiar/expor configuração ou credenciais |
+
+Os padrões `*` servem exclusivamente para descoberta; antes de remover, registrar e verificar os caminhos exatos. O caminho de configuração temporária do Python pode variar se `TMPDIR` estiver configurado; `/tmp` é o local esperado no aparelho.
+
+## Inspeção somente leitura
+
+Executar no PowerShell do computador, com o RG35XX acessível via SSH:
+
+```powershell
+ssh root@192.168.100.19 'for p in /tmp/parallel_cache_probe.py /tmp/rom_path_probe.py /tmp/scrappy-probe-config-* /tmp/__pycache__/parallel_cache_probe.*.pyc /tmp/__pycache__/rom_path_probe.*.pyc /mnt/sdcard/scrappy-parallel-tests /mnt/sdcard/scrappy-rom-path-probe; do if [ -e "$p" ]; then du -sh "$p"; ls -ld "$p"; fi; done; for p in /mnt/sdcard/scrappy-parallel-tests/probe-* /mnt/sdcard/scrappy-rom-path-probe/probe-*; do if [ -d "$p" ]; then du -sh "$p"; ls -ld "$p"; fi; done'
+```
+
+A inspeção mostra somente nomes, metadados e tamanho; não exibe conteúdo de configurações e não apaga nada. Confirmar resultados antes de preparar qualquer comando de remoção.
+
+## Fora do escopo da limpeza
+
+- ROMs originais em `/mnt/sdcard/Roms/`.
+- Instalação Scrappy real em `/run/muos/storage/application/Scrappy/.scrappy/` e seus caches, configurações e arquivos em uso (incluindo caminhos equivalentes por alias/symlink).
+- Artes e metadados reais do catálogo muOS.
+- Scripts-fonte versionáveis `scripts/parallel_cache_probe.py` e `scripts/rom_path_probe.py` no repositório Windows, bem como testes e artefatos OpenSpec.
+- Qualquer arquivo não reconhecido como criado especificamente por nossos diagnósticos.
+
+## Encerramento futuro
+
+- [ ] Confirmar que não há processos de teste ativos.
+- [ ] Conferir listagem real e registrar novos caminhos.
+- [ ] Salvar relatórios/logs relevantes sem credenciais em local apropriado no projeto.
+- [ ] Conferir que cada alvo resolvido está dentro dos diretórios de testes conhecidos ou corresponde a um artefato individual de `/tmp`.
+- [ ] Solicitar confirmação para a limpeza definitiva e remover somente os caminhos aprovados.
+- [ ] Repetir inventário e registrar resultado e espaço recuperado.
+
+
+## Atualização — probe de caminhos confirmado (18/12/2026)
+
+| Caminho exato no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-m9uksm5u/` | Probe com cópia isolada da ISO de 1,7 GB; quatro logs e relatório | Concluído; preservar `report.json` e log de rejeição antes de limpar |
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-cm7vzee3/` | Probe sintético offline; quatro casos | Concluído; preservar relatório e evidências |
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-m9uksm5u/private-k2mhtbvp/` | Cópia e ambiente temporários do primeiro teste | Limpeza automática esperada; confirmar ausência |
+| `/mnt/sdcard/scrappy-rom-path-probe/probe-cm7vzee3/private-ta5ab1hh/` | Arquivo sintético e ambiente temporários do segundo teste | Limpeza automática esperada; confirmar ausência |
+
+Os dois relatórios confirmaram `source_unchanged: true`. Nenhuma limpeza foi executada. A ROM original em `/mnt/sdcard/Roms/PSP/God of War  Chains of Olympus.iso` permanece fora do escopo de remoção.
