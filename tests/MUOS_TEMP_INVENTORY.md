@@ -57,3 +57,14 @@ A inspeção mostra somente nomes, metadados e tamanho; não exibe conteúdo de 
 | `/mnt/sdcard/scrappy-rom-path-probe/probe-cm7vzee3/private-ta5ab1hh/` | Arquivo sintético e ambiente temporários do segundo teste | Limpeza automática esperada; confirmar ausência |
 
 Os dois relatórios confirmaram `source_unchanged: true`. Nenhuma limpeza foi executada. A ROM original em `/mnt/sdcard/Roms/PSP/God of War  Chains of Olympus.iso` permanece fora do escopo de remoção.
+
+## Testes de isolamento de falhas — 18/12/2026
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-fault-test.tar` | Pacote dos testes Lua enviado manualmente | Envio confirmado |
+| `/tmp/scrappy-fault-test/` | Cópia isolada dos módulos e testes Lua, sem alterações na instalação | Execução confirmada (testes passaram) |
+| `/mnt/sdcard/scrappy-fault-tests/probe-8mlcqaak/` | Probe offline de geração mista com cache separado, logs, imagens e relatório | Concluído: 2 sucessos, 1 falha, cache e ROMs originais inalterados |
+| `/tmp/scrappy-fault-config-*/` | HOME e configuração privada do probe | Limpeza automática esperada; confirmar ausência após execução |
+
+Preservar relatórios e imagens de evidência até encerrar a change. Não apagar a instalação, ROMs originais ou cache ativo.

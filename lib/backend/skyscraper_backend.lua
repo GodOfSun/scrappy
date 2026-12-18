@@ -1,349 +1,105 @@
 require("globals")
 local parser = require("lib.parser")
-local rom_paths = require("lib.rom_paths")
+local paths = require("lib.rom_paths")
+local outcomes = require("lib.scrape_outcome")
 local log = require("lib.log")
 local channels = require("lib.backend.channels")
-local pprint = require("lib.pprint")
 local utils = require("helpers.utils")
 local wifi = require("helpers.wifi")
 local socket = require("socket")
-local configs = require("helpers.config")
-local user_config = configs.user_config
+local user_config = require("helpers.config").user_config
 
--- Helper to check if offline mode is enabled
-local function is_offline_mode()
-    return (user_config:read("main", "offlineMode") == "1")
-end
-
-local function log_version(output)
-    if not output then
-        log.write("Failed to run Skyscraper")
-        return
+local blocked_run
+local function emit(event) channels.SKYSCRAPER_OUTPUT:push(event) end
+local function execute(request)
+    local cancelled = false
+    local function is_cancelled()
+        local abort = channels.SKYSCRAPER_ABORT
+        local signal = abort.peek and abort:peek() or abort:pop()
+        if signal and (signal == true or signal.abort) then cancelled = true end
+        return cancelled
     end
-
-    for _, line in ipairs(output) do
-        -- Attempt to parse errors
-        local _, err = parser.parse(line)
-        if err then
-            log.write("Failed to start Skyscraper: " .. err, "skyscraper")
-            break
+    local result = outcomes.retry(function()
+        if user_config:read("main", "offlineMode") ~= "1" and not wifi.is_connected() then
+            return {outcome = "failed", category = "transient", error = "Network disconnected"}
         end
-
-        -- Check for version pattern in the line
-        local version = line:match("(%d+%.%d+%.%d+)")
-        if version then
-            log.write(string.format("Skyscraper version: %s\n", version))
-            break
-        end
-    end
-end
-
-local function emit_ready(game, platform, input_folder, skipped, rom_path, filename, task_id)
-    channels.SKYSCRAPER_GAME_QUEUE:push({
-        game = game,
-        platform = platform,
-        input_folder = input_folder,
-        skipped = skipped, filename = filename, task_id = task_id,
-        source_path = rom_path and filename and rom_paths.source(rom_path, filename) or nil
-    })
-end
-
-local function run_fetch_command(cmd, current_platform, input_folder, op, game_override, idx, total_games, rom_path, task_id)
-    local stderr_to_stdout = " 2>&1"
-    local output = io.popen("nice -n 19 " .. cmd .. stderr_to_stdout)
-    if not output then
-        log.write("Failed to run Skyscraper")
-        channels.SKYSCRAPER_OUTPUT:push({
-            data = {},
-            error = "Failed to run Skyscraper",
-            loading = false
-        })
-        return false, false, true, false
-    end
-
-    local parsed = false
-    local retriable_error = false
-    local fatal_error = false
-    local aborted = false
-    local line_count = 0
-    local games_emitted = 0
-    local known_game = game_override and game_override ~= "none" and rom_path ~= nil
-    local result_title, result_skipped
-
-    for line in output:lines() do
-        line_count = line_count + 1
-
-        -- Abort check every line
-        local abort_sig = channels.SKYSCRAPER_ABORT:pop()
-        if abort_sig and (abort_sig == true or abort_sig.abort) then
-            aborted = true
-            log.write("[fetch] Abort signal received, killing process")
-            channels.SKYSCRAPER_OUTPUT:push({
-                log = "[fetch] Aborted by user"
-            })
-            if output then
-                pcall(output.close, output)
-                output = nil
-            end
-            os.execute("killall -9 Skyscraper Skyscraper.aarch64 2>/dev/null")
-            break
-        end
-
-        -- Check network connection
-        if not is_offline_mode() and not wifi.is_connected() then
-            aborted = true
-            log.write("Network disconnected during scraping")
-            channels.SKYSCRAPER_OUTPUT:push({
-                log = "[fetch] Network disconnected. Stopping scrape.",
-                error = "Network disconnected",
-                loading = false
-            })
-            if output then
-                pcall(output.close, output)
-                output = nil
-            end
-            os.execute("killall -9 Skyscraper Skyscraper.aarch64 2>/dev/null")
-            break
-        end
-
-        line = utils.strip_ansi_colors(line)
-
-        -- If running in per-game incremental mode, adjust #1/1 to true total progress #idx/total_games
-        if total_games and total_games > 1 and line:find("#1/1") then
-            line = line:gsub("#1/1", string.format("#%d/%d", idx, total_games))
-        end
-
-        -- Filter repetitive startup/shutdown boilerplate logs in incremental multi-game mode
-        local is_boilerplate = false
-        if total_games and total_games > 1 then
-            if idx > 1 and (
-                line:find("Running Skyscraper") or
-                line:find("Fetching limits for user") or
-                line:find("Looking for optional") or
-                line:find("Starting scraping run") or
-                line:find("Sit back, relax")
-            ) then
-                is_boilerplate = true
-            end
-            if idx < total_games and (
-                line:find("Resource gathering run completed") or
-                line:find("And here are some neat stats") or
-                line:find("Total completion time") or
-                line:find("Average search match") or
-                line:find("Average entry completeness") or
-                line:find("Total number of games") or
-                line:find("Successfully processed games") or
-                line:find("Skipped games") or
-                line:find("Writing quick id xml") or
-                line:find("resources to cache, please wait")
-            ) then
-                is_boilerplate = true
-            end
-        end
-
-        -- RUNNING TASK; PUSH OUTPUT
-        if (op == "update" or op == "import") and not is_boilerplate then
-            channels.TASK_OUTPUT:push({
-                output = line,
-                error = nil
-            })
-        end
-
-        local res, error, skipped, rtype = parser.parse(line)
-        if known_game and rom_paths.is_path_rejection(line) then
-            error = rom_paths.describe_rejection(rom_paths.source(rom_path, game_override), line)
-            res, skipped, rtype = nil, true, nil
-        end
-        if res ~= nil or error then
-            parsed = true
-        end
-        if res ~= nil then
-            if not is_boilerplate or rtype == "game" then
-                log.write(string.format("[fetch] %s", line), "skyscraper")
-                channels.SKYSCRAPER_OUTPUT:push({
-                    log = string.format("[fetch] %s", line)
-                })
-            end
-            if rtype == "game" then
-                games_emitted = games_emitted + 1
-                if known_game then
-                    result_title, result_skipped = res, skipped
-                else
-                    emit_ready(res, current_platform, input_folder, skipped)
+        return outcomes.execute(request, "fetch", parser, utils.strip_ansi_colors, function(line)
+            log.write("[fetch] " .. line, "skyscraper")
+            local parsed, err = parser.parse(line)
+            if parsed or err or line:find("#%d+/%d+") then
+                local display = line
+                if request.total_games and request.total_games > 1 then
+                    display = display:gsub("#1/1", string.format("#%d/%d", request.index, request.total_games))
                 end
+                emit({kind = "progress", run_id = request.run_id, task_id = request.task_id,
+                    source_path = request.source_path, phase = "fetch", log = "[fetch] " .. display})
             end
-        end
-
-        if res == nil and (error == nil or error == "") and not is_boilerplate then 
-            log.write(string.format("[fetch:raw] %s", line), "skyscraper") 
-        end
-
-        if error ~= nil and error ~= "" then
-            log.write("ERROR: " .. error, "skyscraper")
-            channels.SKYSCRAPER_OUTPUT:push({
-                data = {},
-                error = error,
-                loading = false
-            })
-            if error:lower():find("invalid/empty json") then
-                retriable_error = true
-            else
-                fatal_error = true
+            if request.op == "update" or request.op == "import" then
+                channels.TASK_OUTPUT:push({output = line})
             end
-            break
+        end, is_cancelled)
+    end, function(seconds)
+        for i = 1, seconds * 4 do
+            if is_cancelled() then break end
+            if socket.sleep then socket.sleep(0.25) end
         end
-    end
-
-    if output then
-        pcall(output.close, output)
-        output = nil
-    end
-
-    -- For single-game scrape runs, if process ended without emitting a game result,
-    -- emit a skipped event so UI/state does not hang indefinitely.
-    local game_name = game_override
-    if known_game and not aborted then
-        emit_ready(result_title or game_name, current_platform, input_folder,
-            fatal_error or retriable_error or not result_title or result_skipped,
-            rom_path, game_name, task_id)
-    elseif game_name and game_name ~= "none" and games_emitted == 0 and not aborted then
-        emit_ready(game_name, current_platform, input_folder, true)
-    end
-
-    return (not aborted and not fatal_error), aborted, fatal_error, retriable_error
+    end, is_cancelled)
+    return result
 end
 
 while true do
-    -- Demand a table with command, platform, type, and game from SKYSCRAPER_INPUT
-    local input_data = channels.SKYSCRAPER_INPUT:demand()
-
-    -- Check for exit signal to terminate thread gracefully
-    if input_data.exit then
-        log.write("[fetch] Exit signal received, terminating thread")
-        break
-    end
-
-    -- Extract the command, platform, type, and game
-    local command = input_data.command
-    local current_platform = input_data.platform
-    local input_folder = input_data.input_folder
-    local op = input_data.op
-
-    log.write("Starting Skyscraper, please wait...")
-
-    -- Check network connection
-    if not is_offline_mode() and not wifi.is_connected() then
-        log.write("Network disconnected, aborting scrape")
-        channels.SKYSCRAPER_OUTPUT:push({
-            log = "[fetch] Network disconnected. Please connect to a network and try again.",
-            error = "Network not connected",
-            loading = false
-        })
+    local input = channels.SKYSCRAPER_INPUT:demand()
+    if input.exit then break end
+    if input.version then
+        local output = io.popen("nice -n 19 " .. input.command .. " 2>&1")
+        if output then
+            log.write("Skyscraper version: " .. output:read("*a"))
+            output:close()
+        end
     else
-        if current_platform then
-            channels.SKYSCRAPER_OUTPUT:push({
-                log = "[fetch] Starting Skyscraper for \"" .. current_platform .. "\", please wait..."
-            })
-        end
-
-        log.write(string.format("Running command: %s", command))
-        log.write(string.format("Platform: %s | Game: %s", current_platform or "none", input_data.game or "none"))
-
-        -- Log API/network context
-        if command:find("screenscraper") then
-            log.write("[fetch] Using ScreenScraper API - network delays or rate limits may occur")
-        end
-
-        if current_platform and current_platform ~= "none" then
-            channels.SKYSCRAPER_OUTPUT:push({
-                log = string.format("[fetch] Starting platform %s", current_platform),
-                platform_started = current_platform
-            })
-        end
-
-        -- Special command: version check
-        if input_data.version then
-            local output = io.popen("nice -n 19 " .. command .. " 2>&1")
-            if output then
-                local result = output:read("*a")
-                pcall(output.close, output)
-                local lines = utils.split(result, "\n")
-                log_version(lines)
+        emit({kind = "progress", run_id = input.run_id, phase = "fetch",
+            log = "[fetch] Starting platform " .. tostring(input.platform), platform_started = input.platform})
+        local files = input.filenames or {input.game}
+        local stop
+        for index, filename in ipairs(files) do
+            local request = {}
+            for k, v in pairs(input) do request[k] = v end
+            request.filename = filename
+            request.index, request.total_games = index, #files
+            request.task_id = input.filenames and (input.include_file .. ":" .. index) or input.task_id
+            request.source_path = input.rom_path and filename ~= "none" and paths.source(input.rom_path, filename) or nil
+            if input.filenames then
+                request.command = input.command .. " " .. paths.positional(input.rom_path, filename)
             end
-        else
-            -- The sender supplies the literal list as data; do not parse shell text or trim ROM names.
-            local include_file = input_data.include_file
-            local rom_list = input_data.filenames or {}
-
-            local aborted = false
-
-            if #rom_list > 0 then
-                log.write(string.format("[fetch] Auto-saving DB per game for %d games in platform '%s'", #rom_list, current_platform or "none"))
-                local all_completed = true
-
-                for idx, single_rom in ipairs(rom_list) do
-                    -- Abort check before starting each game
-                    local abort_sig = channels.SKYSCRAPER_ABORT:pop()
-                    if abort_sig and (abort_sig == true or abort_sig.abort) then
-                        aborted = true
-                        all_completed = false
-                        break
-                    end
-                    if not is_offline_mode() and not wifi.is_connected() then
-                        aborted = true
-                        all_completed = false
-                        log.write("Network disconnected during scraping")
-                        channels.SKYSCRAPER_OUTPUT:push({
-                            log = "[fetch] Network disconnected. Stopping scrape.",
-                            error = "Network disconnected",
-                            loading = false
-                        })
-                        break
-                    end
-
-                    -- Verified on RG35XX: positional arguments retain adjacent spaces,
-                    -- unlike --includefrom. Never reconstruct names from the engine output.
-                    local single_cmd = command .. " " .. rom_paths.positional(input_data.rom_path, single_rom)
-                    local task_id = include_file and (include_file .. ":" .. idx) or nil
-                    local success, was_aborted, was_fatal, was_retriable = run_fetch_command(
-                        single_cmd, current_platform, input_folder, op, single_rom, idx, #rom_list,
-                        input_data.rom_path, task_id)
-
-                    if was_aborted then
-                        aborted = true
-                        all_completed = false
-                        break
-                    end
-                end
-
-                if include_file then os.remove(include_file) end
-
-                if current_platform and not aborted and all_completed then
-                    channels.SKYSCRAPER_OUTPUT:push({
-                        log = string.format("[fetch] Platform %s completed", current_platform),
-                        include_file = include_file
-                    })
-                end
+            local result
+            if stop or (input.run_id and blocked_run == input.run_id) then
+                result = {outcome = "pending", category = "pending", error = "Run stopped before this ROM"}
             else
-                -- Single game or non-includefrom command: run directly
-                local success, was_aborted, was_fatal, was_retriable = run_fetch_command(
-                    command, current_platform, input_folder, op, rom_list[1] or input_data.game, 1, 1,
-                    input_data.rom_path, include_file
-                )
-                if include_file then os.remove(include_file) end
-
-                if current_platform and not was_aborted and not was_fatal then
-                    channels.SKYSCRAPER_OUTPUT:push({
-                        log = string.format("[fetch] Platform %s completed", current_platform),
-                        include_file = include_file
-                    })
+                result = execute(request)
+            end
+            local event = outcomes.event(request, "fetch", result.outcome, result.category, result.error, result.title)
+            event.attempts = result.attempts
+            if input.run_id then
+                emit(event)
+            else
+                -- Single scrape and tools use their legacy channels, but only
+                -- after the same process-exit validation.
+                event.game = event.title
+                event.skipped = not event.success
+                channels.SKYSCRAPER_GAME_QUEUE:push(event)
+                if event.error and event.outcome ~= "skipped" then
+                    emit({error = event.error, source_path = event.source_path})
                 end
             end
+            if result.category == "infrastructure" or result.category == "rate_limit"
+                or result.category == "transient" or result.outcome == "cancelled" then
+                stop = true
+                blocked_run = input.run_id
+            end
         end
+        if input.include_file then os.remove(input.include_file) end
+        emit({kind = "phase_finished", phase = "fetch", run_id = input.run_id,
+            task_id = input.include_file, include_file = input.include_file,
+            log = "[fetch] Platform " .. tostring(input.platform) .. " completed"})
     end
-end
-
-function love.threaderror(thread, errorstr)
-    print(errorstr)
-    log.write(errorstr)
 end

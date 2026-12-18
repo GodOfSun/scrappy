@@ -77,12 +77,11 @@ end
 function skyscraper.restart_threads()
     log.write("Restarting Skyscraper threads")
 
-    -- CRITICAL: Kill any running Skyscraper processes FIRST
+    -- A persistent abort signal is visible to every worker before the kill.
+    channels.SKYSCRAPER_ABORT:push(true)
+    -- CRITICAL: Kill any running Skyscraper processes
     -- Forces io.popen to return for blocked threads
     os.execute("killall -9 Skyscraper Skyscraper.aarch64 2>/dev/null")
-
-    -- Set abort flag so threads know to stop
-    channels.SKYSCRAPER_ABORT:push(true)
 
     -- Clear all channels to remove any pending work
     channels.SKYSCRAPER_INPUT:clear()
@@ -473,7 +472,7 @@ local function append_enabled_media_flags(flags)
     end
 end
 
-function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames)
+function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id)
     local flags = {"unattend"}
     if not refresh then
         table.insert(flags, "onlymissing")
@@ -493,7 +492,7 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
         refresh = refresh
     })
     skyscraper.run(command, input_folder, platform, "update", nil, {
-        rom_path = rom_path, include_file = include_from, filenames = filenames
+        rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id
     })
 end
 
@@ -508,11 +507,11 @@ function skyscraper.update_artwork(rom_path, rom, input_folder, platform, artwor
         refresh = true
     })
     skyscraper.run(update_command, input_folder, platform, "generate", rom, {
-        source_path = rom_paths.source(rom_path, rom), filename = rom
+        source_path = rom_paths.source(rom_path, rom), filename = rom, rom_path = rom_path
     })
 end
 
-function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id, filename)
+function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id, filename, run_id)
     local artwork = WORK_DIR .. "/templates/" .. artwork .. ".xml"
 
     local update_command = generate_command({
@@ -526,7 +525,7 @@ function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, p
         refresh = true
     })
     skyscraper.run(update_command, input_folder, platform, "generate", filename or ("chunk-" .. chunk_id), {
-        task_id = chunk_id, include_file = include_file, filename = filename,
+        task_id = chunk_id, include_file = include_file, filename = filename, run_id = run_id, rom_path = rom_path,
         source_path = filename and rom_paths.source(rom_path, filename) or nil
     })
 end

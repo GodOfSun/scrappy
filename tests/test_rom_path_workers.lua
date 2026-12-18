@@ -44,7 +44,7 @@ local commands = {}
 io.popen = function(command)
     table.insert(commands, command)
     local i = 0
-    return {lines = function() return function() i=i+1; return ({"Processing", "Completed"})[i] end end,
+    return {lines = function() return function() i=i+1; return ({"Game 'Same Title' found!", "Successfully processed games: 1", "__SCRAPPY_CHILD_EXIT__=0"})[i] end end,
         close = function() return true end}
 end
 dofile("lib/backend/skyscraper_generate_backend.lua")
@@ -55,7 +55,7 @@ end
 for _, event in ipairs(channels.SKYSCRAPER_GEN_OUTPUT.values) do finished[event.task_id] = event end
 for index, item in ipairs(fixtures.duplicate_title) do
     local source = paths.source(item.directory, item.filename)
-    assert(found[source] and found[source].task_id == names[index])
+    assert(found[source] and found[source].task_id == names[index] and found[source].success)
     assert(finished[names[index]].source_path == source)
     os.remove(names[index])
 end
@@ -116,5 +116,41 @@ for _, event in ipairs(channels.SKYSCRAPER_OUTPUT.values) do
 end
 assert(generation_rejected, "generation must report the original source path")
 os.remove(generation_manifest)
+-- Classic sends typed terminal events to one ordered channel. A rejected ROM
+-- does not interrupt the following ROM, and a found line is not a result.
+channels.SKYSCRAPER_OUTPUT.values = {}
+channels.SKYSCRAPER_GAME_QUEUE.values = {}
+local mixed = {"A.zip", "Missing.zip", "B.zip"}
+local mixed_manifest = assert(paths.create_include(mixed))
+engine.fetch_artwork("/mnt/sdcard/ROMS/PSP", "PSP", "psp", nil, mixed_manifest, false, mixed, "run-mixed")
+channels.SKYSCRAPER_INPUT:push({exit = true})
+local calls, closures = 0, 0
+io.popen = function(command)
+    calls = calls + 1
+    local output = command:find("Missing.zip", 1, true)
+        and {"Skyscraper: cannot access file: Missing.zip", "__SCRAPPY_CHILD_EXIT__=1"}
+        or {"Game 'Same Title' found!", "Successfully processed games: 1", "__SCRAPPY_CHILD_EXIT__=0"}
+    local i = 0
+    return {lines = function() return function()
+        local count = 0
+        for _, event in ipairs(channels.SKYSCRAPER_OUTPUT.values) do
+            if event.kind == "terminal" then count = count + 1 end
+        end
+        assert(count == closures, "terminal event before child close")
+        i = i + 1; return output[i]
+    end end, close = function() closures = closures + 1; return true end}
+end
+dofile("lib/backend/skyscraper_backend.lua")
+local terminals = {}
+for _, event in ipairs(channels.SKYSCRAPER_OUTPUT.values) do
+    if event.kind == "terminal" then terminals[#terminals+1] = event end
+end
+assert(calls == 3 and closures == 3 and #terminals == 3)
+for i, event in ipairs(terminals) do
+    assert(event.run_id == "run-mixed" and event.task_id == mixed_manifest .. ":" .. i)
+    assert(event.source_path == paths.source("/mnt/sdcard/ROMS/PSP", mixed[i]))
+    assert(event.outcome == (i == 2 and "failed" or "success"))
+end
+assert(#channels.SKYSCRAPER_GAME_QUEUE.values == 0, "Classic terminals must stay on ordered output channel")
 io.popen = real_popen
 print("ROM worker identity tests passed")

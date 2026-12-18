@@ -237,6 +237,21 @@ local state = {
   }
 --]]
 local game_file_map = {}
+local Ledger = require("lib.scrape_ledger")
+local run_sequence = 0
+
+local function summary_text()
+    local counts, details = state.ledger:summary()
+    return string.format("Total: %d | Success: %d | Failed: %d | Skipped: %d | Pending: %d | Cancelled: %d",
+        counts.total, counts.success, counts.failed, counts.skipped, counts.pending, counts.cancelled)
+        .. (#details > 0 and "\n" .. table.concat(details, "\n") or "")
+end
+
+local function log_run_summary()
+    if not state.ledger then return end
+    log.write(summary_text())
+    for _, row in ipairs(state.ledger:report()) do log.write(row) end
+end
 
 -- Display popup window
 local function show_info_window(title, content)
@@ -467,6 +482,10 @@ local function scrape_platforms()
     state.queued_games = {}
     state.tasks_in_progress = {}
     state.completed_sources = {}
+    run_sequence = run_sequence + 1
+    state.run_id = tostring(run_sequence)
+    state.ledger = Ledger.new(state.run_id)
+    state.fetch_batches = {}
     state.include_files = {}
     state.platform_context = {}
     state.pending_platforms = 0
@@ -564,7 +583,7 @@ local function scrape_platforms()
             local game_title = utils.get_filename(rom)
 
             local source_path = rom_paths.source(platform_path, rom)
-            if seen_sources[source_path] then goto continue_rom end
+            if seen_sources[source_path] or game_file_map[source_path] then goto continue_rom end
             seen_sources[source_path] = true
 
             -- Identify which media types we actually need to scrape for this game
@@ -600,7 +619,7 @@ local function scrape_platforms()
             local manuals_enabled = artwork.is_manuals_enabled()
 
             local needs_fetch, refresh = artwork.get_fetch_requirements(cached_res, videos_enabled, manuals_enabled, offline_mode)
-            if needs_fetch then
+            if needs_fetch and not rom:find("[\r\n%z]") then
                 table.insert(fetch_rom_files, rom)
                 uncached_games = true
                 force_refresh = force_refresh or refresh
@@ -612,7 +631,13 @@ local function scrape_platforms()
                 input_folder = src, platform = dest, skipped = false
             }
             game_file_map[source_path] = entry
+            state.ledger:add(entry)
             state.tasks = state.tasks + 1
+            if rom:find("[\r\n%z]") then
+                entry.outcome, entry.reason = "skipped", "Unsupported include-list filename"
+                state.tasks = state.tasks - 1
+                state.failed_tasks[#state.failed_tasks + 1] = source_path
+            end
             table.insert(game_list, entry)
 
             ::continue_rom::
@@ -635,9 +660,13 @@ local function scrape_platforms()
             local fetch_file, err = rom_paths.create_include(fetch_rom_files)
             if fetch_file then
                 state.include_files[fetch_file] = true
-                skyscraper.fetch_artwork(platform_path, src, dest, nil, fetch_file, force_refresh, fetch_rom_files)
+                state.fetch_batches[fetch_file] = true
+                for index, filename in ipairs(fetch_rom_files) do
+                    state.ledger:register(game_file_map[rom_paths.source(platform_path, filename)], "fetch", fetch_file .. ":" .. index)
+                end
+                skyscraper.fetch_artwork(platform_path, src, dest, nil, fetch_file, force_refresh, fetch_rom_files, state.run_id)
             else
-                channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), loading = false})
+                channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), loading = false, run_id = state.run_id})
             end
         else
             print("ALL GAMES ARE CACHED FOR " .. src)
@@ -645,7 +674,7 @@ local function scrape_platforms()
         ::skip::
     end
 
-    state.total = state.tasks
+    state.total = state.ledger:summary().total
     if state.total > 0 then
         state.scraping = true
         state.fetch_phase = true
@@ -844,7 +873,7 @@ local function toggle_dashboard_server()
 end
 
 -- Stops all scraping and clears queue
-local function halt_scraping()
+local function halt_scraping(reason)
     -- Clear UI output channel
     channels.TASK_OUTPUT:clear()
 
@@ -860,9 +889,15 @@ local function halt_scraping()
     state.fetch_phase = true
     state.pending_platforms = 0
     state.queued_games = {}
-    state.failed_tasks = {}
+    if state.ledger then
+        state.ledger:stop(reason and "pending" or "cancelled", reason or "Cancelled by user")
+        local counts, details = state.ledger:summary()
+        state.failed_tasks = details
+        state.total = counts.total
+        log_run_summary()
+    end
     state.tasks = 0
-    state.total = 0
+    state.run_id = nil
     state.tasks_in_progress = {} -- Clear concurrent tasks
     state.platform_context = {} -- Clear platform context
     if scraping_window then
@@ -873,6 +908,7 @@ local function halt_scraping()
     if dashboard_server_running then
         write_dashboard_state()
     end
+    if not reason and state.ledger then show_info_window("Scraping cancelled", summary_text()) end
 end
 
 -- Consolidates and transitions to generation phase, dividing work into chunks for thread workers
@@ -881,12 +917,7 @@ function start_generation_phase()
     state.phase_start_time = love.timer.getTime()
     print(string.format("==== STARTING GENERATION PHASE ===="))
 
-    local old_total = state.total
-    state.total = #state.queued_games
-    state.tasks = #state.queued_games
-
-    print(string.format("Transitioning to GENERATION PHASE with %d queued games (was expecting %d)", state.total, old_total))
-    log.write(string.format("Syncing task count: %d -> %d to match queued games", old_total, state.total))
+    log.write(string.format("Transitioning to GENERATION PHASE with %d remaining ROMs", state.tasks))
 
     -- Update UI
     local ui_progress = scraping_window ^ "progress"
@@ -902,18 +933,20 @@ function start_generation_phase()
     -- the single-ROM include prevents a display title from ambiguously identifying
     -- two members of the same batch. Its reserved filename is also the task ID.
     for _, entry in ipairs(state.queued_games) do
+        if not entry.outcome then
         local include_file, err = rom_paths.create_include({entry.filename})
         if include_file then
             state.include_files[include_file] = true
+            state.ledger:register(entry, "generate", include_file)
             channels.SKYSCRAPER_GAME_QUEUE:push({
                 game = entry.filename, filename = entry.filename,
                 source_path = entry.source_path, platform = entry.platform,
                 input_folder = entry.input_folder, platform_path = entry.platform_path,
-                include_file = include_file, task_id = include_file, skipped = false
+                include_file = include_file, task_id = include_file, run_id = state.run_id, skipped = false
             })
         else
-            channels.SKYSCRAPER_OUTPUT:push({title = entry.title, platform = entry.platform,
-                source_path = entry.source_path, success = false, log = tostring(err)})
+            channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), run_id = state.run_id})
+        end
         end
     end
 
@@ -935,14 +968,8 @@ function start_generation_phase()
             end
         end
 
-        local msg
-        if #state.failed_tasks > 0 then
-            msg = string.format("Scraped 0 games, %d failed or skipped! %s", #state.failed_tasks, table.concat(state.failed_tasks, ", "))
-        else
-            msg = "All selected platforms already have complete artwork or no new games were found!"
-        end
-        show_info_window("Finished scraping", msg)
-        channels.SKYSCRAPER_OUTPUT:clear()
+        show_info_window("Finished scraping", summary_text())
+        log_run_summary()
     end
 end
 
@@ -959,10 +986,41 @@ end
 
 -- Takes the output from Skyscraper commands and updates state
 local function update_state(t)
-    if t.error and t.error ~= "" then
+    if t.run_id and t.run_id ~= state.run_id then
+        log.write("Ignoring stale event: " .. tostring(t.task_id))
+        return
+    end
+    if t.kind == "terminal" and t.run_id then
+        local entry = state.ledger and state.ledger:accept(t)
+        if not entry then
+            log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
+            return
+        end
+        if t.phase == "fetch" then
+            if t.outcome ~= "success" then
+                state.tasks = state.tasks - 1
+                add_failed_task(t.source_path)
+            end
+        else
+            state.completed_sources[t.source_path] = true
+        end
+        if t.category == "infrastructure" or t.category == "rate_limit" or t.category == "transient"
+            or t.outcome == "cancelled" then
+            halt_scraping(t.error or "Scrape stopped")
+            show_info_window("Scraping stopped", summary_text())
+            return
+        end
+        if t.phase == "fetch" then return end
+        if not t.success then t.title = utils.get_filename(entry.filename) end
+    elseif t.error and t.error ~= "" then
+        if state.scraping and not t.run_id then
+            log.write("Ignoring uncorrelated error: " .. t.error)
+            return
+        end
         state.error = t.error
-        show_info_window("Error", t.error)
-        halt_scraping()
+        halt_scraping(t.error)
+        show_info_window("Error", state.ledger and summary_text() or t.error)
+        return
     end
     if t.log then
         table.insert(state.log, t.log)
@@ -1040,8 +1098,9 @@ local function update_state(t)
         end
 
         -- Check if this is a fetch completion message
-        local completed_platform = t.log:match("%[fetch%] Platform (.-) completed")
-        if completed_platform then
+        if t.kind == "phase_finished" and t.phase == "fetch" and t.run_id == state.run_id
+            and state.fetch_batches and state.fetch_batches[t.task_id] then
+            state.fetch_batches[t.task_id] = nil
             if t.include_file and state.include_files then state.include_files[t.include_file] = nil end
             state.pending_platforms = math.max(0, state.pending_platforms - 1)
             print(string.format("Platform fetch completed. Pending: %d", state.pending_platforms))
@@ -1053,9 +1112,9 @@ local function update_state(t)
         end
     end
     if t.title then
-        if t.source_path and state.completed_sources then
-            if state.completed_sources[t.source_path] then return end
-            state.completed_sources[t.source_path] = true
+        if t.title ~= "fake-rom" and (not t.run_id or t.kind ~= "terminal" or t.phase ~= "generate") then
+            log.write("Ignoring uncorrelated generation result: " .. tostring(t.title))
+            return
         end
         state.loading = false
         -- Menu UI elements
@@ -1152,10 +1211,8 @@ local function update_state(t)
                     scraping_log.text = ""
                 end
                 -- Show success message
-                show_info_window("Finished scraping",
-                    string.format("Scraped %d games, %d failed or skipped! %s", grand_total, #state.failed_tasks,
-                        table.concat(state.failed_tasks, ", ")))
-                channels.SKYSCRAPER_OUTPUT:clear()
+                show_info_window("Finished scraping", summary_text())
+                log_run_summary()
             end
         end
     end
@@ -1659,7 +1716,8 @@ local function process_game_queue()
 
         if finished_signal.finished then
             for i, task in ipairs(state.tasks_in_progress) do
-                if finished_signal.task_id and task.task_id == finished_signal.task_id then
+                if finished_signal.run_id == state.run_id and finished_signal.task_id and task.task_id == finished_signal.task_id
+                    and task.source_path == finished_signal.source_path then
                     task.worker_finished = true
                     break
                 end
@@ -1693,6 +1751,13 @@ local function process_game_queue()
 
         local ready = channels.SKYSCRAPER_GAME_QUEUE:pop()
         if not ready then break end
+        if not state.scraping or state.fetch_phase or ready.run_id ~= state.run_id
+            or not ready.task_id or not state.ledger.tasks[ready.task_id]
+            or state.ledger.tasks[ready.task_id].source_path ~= ready.source_path
+            or state.ledger.tasks[ready.task_id].outcome then
+            log.write("Ignoring unmatched ready event: " .. tostring(ready.task_id))
+            goto next_ready
+        end
 
         local game, platform, input_folder, skipped = ready.game, ready.platform, ready.input_folder, ready.skipped
         print("\nReceived a ready signal, queuing update_artwork for " .. game)
@@ -1723,7 +1788,7 @@ local function process_game_queue()
         if state.fetch_phase then
             if skipped then add_failed_task(ready.source_path or game) end
             log.write(string.format("Fetched: %s", ready.source_path or game))
-        elseif ready.task_id and ready.include_file and ready.source_path then
+        elseif ready.run_id == state.run_id and ready.task_id and ready.include_file and ready.source_path then
             local entry = game_file_map[ready.source_path]
             if entry then
                 local catalogue_title = utils.get_filename_from_path(entry.filename)
@@ -1747,9 +1812,10 @@ local function process_game_queue()
                     started_at = love.timer.getTime(), include_file = ready.include_file
                 })
                 skyscraper.update_artwork_chunk(ready.platform_path, ready.include_file,
-                    input_folder, platform, templates[current_template], ready.task_id, ready.filename)
+                    input_folder, platform, templates[current_template], ready.task_id, ready.filename, state.run_id)
             end
         end
+        ::next_ready::
     end
 end
 
