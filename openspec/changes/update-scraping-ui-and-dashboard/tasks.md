@@ -12,5 +12,5 @@
 
 ## 3. Release acceptance
 
-- [ ] 3.1 Run Classic and Consumer on RG35XX, including PSP literal paths, same-cache batches, cross-platform overlap and interrupted resume; compare outputs, peak resource use, timing and summary.
+- [x] 3.1 Run Classic and Consumer on RG35XX, including PSP literal paths, same-cache batches, cross-platform overlap and interrupted resume; compare outputs, peak resource use, timing and summary. (Evidence: `tests/scraping_ui_trace.md`. With a warm cache, the overlap run checked only for regressions; its gain was not measured.)
 - [x] 3.2 Document new settings, limitations, recovery and Classic fallback; confirm Consumer remains opt-in until the device acceptance criteria pass.

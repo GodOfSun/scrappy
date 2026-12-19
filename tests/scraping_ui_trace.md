@@ -32,51 +32,65 @@ admitir trabalho e encerra os processos no quadro seguinte; o término não
 confirmado mantém o cache bloqueado e aparece no resumo; o dashboard recebe
 `status: stopping` e depois `cancelled`/`stopped`, nunca `finished`.
 
-## Tarefa 3.1 — aceitação no RG35XX (pendente)
+## Tarefa 3.1 — aceitação no RG35XX (19/12/2026)
 
-Requer o aparelho. Mesmo método das changes anteriores: catálogo isolado,
-backup da instalação antes e restauração depois.
+Aparelho com o código da branch `feat/scraping-ui-and-dashboard` (versão
+anterior salva em `/mnt/sdcard/scrappy-ui-bench/app-antes-deploy.tar`),
+seleção PS + PSP (56 ROMs, a mesma 1 pulada em todas; inclui caminhos PSP e
+uma subpasta com espaços e parênteses), cache já aquecido, catálogo isolado
+por execução em `/mnt/sdcard/scrappy-ui-bench/<nome>/catalogue`, um gerador
+(`concurrentGeneration = 1`). Coleta com [`tests/ui_bench.sh`](ui_bench.sh):
+`prep` grava e confere o config, `mon` amostra CPU/memória a cada 2 s,
+`collect` guarda log e md5 do catálogo, `report` lê modo/lote/destino do log.
 
-### Passo 1 — Windows PowerShell (pasta `scrappy`)
+| métrica | classic2 | consumer2 | consumer-ov2 | retomada |
+|---|---|---|---|---|
+| modo (log) / lote / overlap | classic / 25 / 0 | consumer / 25 / 0 | consumer / 25 / 1 | consumer / 3 / 0 |
+| cópias no catálogo certo | 165/165 | 165/165 | 165/165 | 165/165 |
+| duração | 222 s | **107 s** | **105 s** | 126 s (com pausa) |
+| resultado | Completed 55/56 | Completed 55/56 | Completed 55/56 | Completed 55/56 |
+| cache hits / downloads | 55 / 0 | 55 / 0 | 55 / 0 | 46 / 0 |
+| gerados / consolidados | 55 / 55 | 55 / 55 | 55 / 55 | 46 / 46 |
+| retomados (sem regerar) | 0 | 0 | 0 | **9** |
+| CPU média / pico | 41% / 80% | 32% / 52% | 31% / 53% | — |
+| pico mem. sistema | 258 MB | 282 MB | 259 MB | — |
+| pico love / Skyscraper | 156 / 131 MB | 152 / 127 MB | 131 / 127 MB | — |
+| Skyscrapers simultâneos | 1 | 1 (0/82 amostras com 2) | 1 (0/85) | — |
+| md5 vs classic2 | base | **0 diferenças** | **0 diferenças** | **0 diferenças** |
 
-```powershell
-tar -cf "$env:TEMP\scrappy-ui-install.tar" lib helpers scenes scripts
-```
+- **Saída:** os quatro catálogos (165 arquivos, 24 448 KB) são idênticos byte
+  a byte.
+- **Tempo:** Consumer levou 52% menos que Classic com o mesmo número de
+  geradores, e com menos CPU.
+- **Recursos:** sem regressão. O app e o Skyscraper ficaram iguais ou menores.
+  O pico do sistema oscila cerca de 25 MB entre execuções.
+- **Retomada:**
+  - B no meio da execução mostrou *Stopping safely* e depois `Partial run (not
+    complete): 9 of 56` (`Cancelled: 47`).
+  - Start de novo abriu o popup. A escolha *Resume* retomou o mesmo job
+    (`1797703830-7328`) e terminou com `Completed: 55 of 56` e
+    `Resumed (verified, not regenerated): 9`.
+  - Foram 9 tarefas Skyscraper antes da parada e 46 depois. Nenhuma das 9 ROMs
+    retomadas foi regerada.
+- **Limitação:**
+  - Com o cache cheio não houve busca para sobrepor à geração. Por isso a
+    execução com `pipelineOverlap=1` nunca teve 2 processos e não mediu o ganho
+    da sobreposição entre caches. Medir isso exige uma execução com cache frio
+    (rede e cotas do ScreenScraper).
+  - O que esta bateria garante para o OV é só a ausência de regressão: mesma
+    saída, mesmos recursos e no máximo 2 processos.
 
-```powershell
-scp "$env:TEMP\scrappy-ui-install.tar" root@192.168.100.19:/tmp/scrappy-ui-install.tar
-```
+Achados do roteiro, já corrigidos no script:
+- O app grava `chave = valor` e o parser fica com a última ocorrência. O
+  `prep` antigo só apagava `chave=`, e por isso as três primeiras execuções
+  rodaram como classic com lote 5. Agora o `prep` confere os valores efetivos
+  e o `report` lê o modo do log.
+- `find -exec {} +` não funciona no BusyBox, e os md5 saíam vazios.
 
-### Passo 2 — muOS SSH: backup e instalação
+### Restauração
 
-```sh
-cd /run/muos/storage/application/Scrappy/.scrappy && ! pidof love
-B=/mnt/sdcard/scrappy-ui-backup
-mkdir "$B" && tar -cf "$B/install.tar" lib helpers scenes scripts config.ini && md5sum config.ini > "$B/config.md5" && tar -xf /tmp/scrappy-ui-install.tar -C . && echo INSTALADO
-```
+Config original em `/mnt/sdcard/scrappy-ui-bench/config.ini.orig`
+(`sh /tmp/ui_bench.sh restore`, com o app fechado). Código anterior em
+`app-antes-deploy.tar`.
 
-### Passo 3 — roteiro (para cada modo: Settings > Performance > Classic / Consumer)
-
-1. Catálogo isolado (`cataloguePath` em `[overrides]`), só PSP marcada (nomes
-   com espaço/colchetes), "Scrape All". Medir em paralelo:
-   `while pidof love >/dev/null; do date +%T; free -m | sed -n 2p; top -bn1 | head -15; sleep 5; done > /tmp/ui-<modo>.res`
-2. Consumer com `pipelineBatchTarget=3`: conferir no log lotes do mesmo cache
-   (`Consolidated`) e, com duas plataformas, sobreposição entre caches
-   distintos (`pipelineOverlap=1`).
-3. Interromper (B) depois do primeiro lote: tela mostra *Stopping safely...*,
-   resumo "Partial run"; dashboard mostra *Cancelled (partial run)*. Iniciar de
-   novo: popup oferece Retomar; conferir *Resumed* > 0 e nada regerado.
-4. Comparar saídas Classic × Consumer:
-   `cd <catálogo>/<PSP> && find . -type f -exec md5sum {} + | sort -k2 > /tmp/ui-<modo>.md5`,
-   depois `diff /tmp/ui-classic.md5 /tmp/ui-consumer.md5`.
-5. Registrar tempo total, pico de memória/CPU e o resumo final de cada modo
-   neste arquivo.
-
-### Passo 4 — restauração
-
-```sh
-cd /run/muos/storage/application/Scrappy/.scrappy && ! pidof love && tar -xf /mnt/sdcard/scrappy-ui-backup/install.tar -C . && md5sum -c /mnt/sdcard/scrappy-ui-backup/config.md5
-```
-
-Critério: Consumer continua opt-in (padrão Classic, rótulo "experimental")
-até este roteiro passar sem diferença de saída e sem regressão de recursos.
+Critério: Consumer continua opt-in (padrão Classic, rótulo "experimental").
