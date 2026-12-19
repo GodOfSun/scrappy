@@ -191,6 +191,7 @@ if (Test-Path -LiteralPath $muxLangPath) {
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "helpers") -Destination $workHiddenDir -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "lib") -Destination $workHiddenDir -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "scenes") -Destination $workHiddenDir -Recurse -Force
+if (Test-Path -LiteralPath (Join-Path $ProjectRoot "scripts") -PathType Container) {
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "scripts") -Destination $workHiddenDir -Recurse -Force
 }
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "templates") -Destination $workHiddenDir -Recurse -Force
