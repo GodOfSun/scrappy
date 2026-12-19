@@ -239,6 +239,10 @@ local state = {
 local game_file_map = {}
 local Ledger = require("lib.scrape_ledger")
 local Pipeline = require("lib.scrape_pipeline")
+local CacheLock = require("lib.cache_lock")
+-- Ownership of actual platform caches by Scrappy-launched engine processes.
+-- It outlives a run so a cancelled child keeps its cache until it has exited.
+local cache_locks = CacheLock.new()
 local run_sequence = 0
 
 local function summary_text()
@@ -450,6 +454,17 @@ local function update_output_types()
     end
 end
 
+-- Resolved once per platform and run (resolution may spawn readlink).
+local function cache_key_for(platform)
+    state.cache_keys = state.cache_keys or {}
+    local key = state.cache_keys[platform]
+    if not key then
+        key = skyscraper.cache_key(platform)
+        state.cache_keys[platform] = key
+    end
+    return key
+end
+
 -- Main function to scrape selected platforms
 local function scrape_platforms()
     sound.play("nav_confirm")
@@ -477,15 +492,29 @@ local function scrape_platforms()
     -- Load selected platforms
     local selected_platforms = user_config:get().platformsSelected
     local rom_path, _ = user_config:get_paths() -- kept for reference; per-platform path resolved below
+    if cache_locks:suspended() then
+        -- A previous child was never confirmed stopped; confirm before reuse.
+        cache_locks:settle(skyscraper.restart_threads())
+        if cache_locks:suspended() then
+            show_info_window("Scraping stopped", "A previous Skyscraper process could not be confirmed stopped.")
+            return
+        end
+    end
     state.total = 0
     state.tasks = 0
     state.failed_tasks = {}
     state.queued_games = {}
+    -- Return caches of finished leftovers; a child that never reported its
+    -- exit keeps its cache.
+    for _, task in ipairs(state.tasks_in_progress or {}) do
+        if task.cache_key and task.worker_finished then cache_locks:release(task.cache_key, task) end
+    end
     state.tasks_in_progress = {}
     state.completed_sources = {}
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
     state.ledger = Ledger.new(state.run_id)
+    state.cache_keys = {}
     state.pipeline = nil
     state.pipeline_fetch_id = nil
     if user_config:read("main", "scrapePipelineMode") == "pipeline" then
@@ -493,7 +522,10 @@ local function scrape_platforms()
             local value = tonumber(user_config:read("main", key))
             return value and value >= 1 and value < math.huge and value == math.floor(value) and value or default
         end
-        state.pipeline = Pipeline.new(limit("pipelineQueueCapacity", 50), limit("pipelineBatchTarget", 25))
+        -- pipelineOverlap=1 lets one fetch and one generation run at once on
+        -- distinct actual caches; otherwise the pipeline stays serial.
+        state.pipeline = Pipeline.new(limit("pipelineQueueCapacity", 50), limit("pipelineBatchTarget", 25),
+            cache_locks, user_config:read("main", "pipelineOverlap") == "1")
     end
     state.fetch_batches = {}
     state.include_files = {}
@@ -654,7 +686,7 @@ local function scrape_platforms()
                     state.tasks = state.tasks - 1
                     state.failed_tasks[#state.failed_tasks + 1] = source_path
                 end
-                state.pipeline:add(entry, pea_key, not needs_fetch and cached_res and cached_res.title == true)
+                state.pipeline:add(entry, cache_key_for(dest), not needs_fetch and cached_res and cached_res.title == true)
             end
             table.insert(game_list, entry)
 
@@ -901,8 +933,9 @@ local function halt_scraping(reason)
     log.write("Halting scraping...")
     if state.pipeline then state.pipeline:cancel(reason and "pending" or "cancelled") end
 
-    -- Restart threads to ensure clean state
-    skyscraper.restart_threads()
+    -- Restart threads to ensure clean state. Caches held by interrupted
+    -- children are released only if their termination is confirmed.
+    cache_locks:settle(skyscraper.restart_threads())
     for name in pairs(state.include_files or {}) do os.remove(name) end
     state.include_files = {}
 
@@ -1027,9 +1060,10 @@ end
 
 local function pump_pipeline()
     local pipeline = state.pipeline
-    if not pipeline or not state.scraping or state.loading or state.pipeline_fetch_id
-        or #state.tasks_in_progress > 0 then return end
-    if pipeline:finished() then
+    if not pipeline or not state.scraping or state.loading then return end
+    local fetch_idle, generation_idle = not state.pipeline_fetch_id, #state.tasks_in_progress == 0
+    if not (fetch_idle and generation_idle) and not pipeline.overlap then return end
+    if fetch_idle and generation_idle and pipeline:finished() then
         if state.tasks ~= 0 then
             halt_scraping("Pipeline task accounting mismatch")
             show_info_window("Scraping stopped", summary_text())
@@ -1038,7 +1072,8 @@ local function pump_pipeline()
         finish_pipeline()
         return
     end
-    local phase, entry = pipeline:next()
+    -- Each phase waits for its own worker to report completion.
+    local phase, entry = pipeline:next({fetch = fetch_idle, generate = generation_idle})
     if not phase then return end
     state.fetch_phase = phase == "fetch"
     local include_file, err = rom_paths.create_include({entry.filename})
@@ -1822,6 +1857,7 @@ local function process_game_queue()
                 os.remove(task.include_file)
                 state.include_files[task.include_file] = nil
             end
+            if task.cache_key then cache_locks:release(task.cache_key, task) end
             table.remove(state.tasks_in_progress, i)
         end
     end
@@ -1833,15 +1869,18 @@ local function process_game_queue()
 
     -- Drain all game events from Skyscraper
     -- This prevents race conditions where "fetch completed" arrives before all "game found" events are processed
+    -- Pipeline fetches report through SKYSCRAPER_OUTPUT only; every pipeline
+    -- ready event is a generation request, even while a fetch overlaps it.
+    local fetching = state.fetch_phase and not state.pipeline
     while true do
         -- Check maximum concurrent worker capacity
-        if not state.fetch_phase and #state.tasks_in_progress >= state.max_concurrent_tasks then
+        if not fetching and #state.tasks_in_progress >= state.max_concurrent_tasks then
             break
         end
 
         local ready = channels.SKYSCRAPER_GAME_QUEUE:pop()
         if not ready then break end
-        if not state.scraping or state.fetch_phase or ready.run_id ~= state.run_id
+        if not state.scraping or fetching or ready.run_id ~= state.run_id
             or not ready.task_id or not state.ledger.tasks[ready.task_id]
             or state.ledger.tasks[ready.task_id].source_path ~= ready.source_path
             or state.ledger.tasks[ready.task_id].outcome then
@@ -1862,7 +1901,7 @@ local function process_game_queue()
 
         local ui_source = scraping_window ^ "scraper_source"
         if ui_source then
-            if state.fetch_phase then
+            if fetching then
                 local module = skyscraper.get_module_name(platform)
                 local module_map = {
                     screenscraper = "ScreenScraper",
@@ -1875,7 +1914,7 @@ local function process_game_queue()
                 ui_source.text = "Source: Local"
             end
         end
-        if state.fetch_phase then
+        if fetching then
             if skipped then add_failed_task(ready.source_path or game) end
             log.write(string.format("Fetched: %s", ready.source_path or game))
         elseif ready.run_id == state.run_id and ready.task_id and ready.include_file and ready.source_path then
@@ -1890,17 +1929,25 @@ local function process_game_queue()
                         break
                     end
                 end
-                if collision then
-                    channels.SKYSCRAPER_GAME_QUEUE:push(ready)
-                    break
-                end
-                table.insert(state.tasks_in_progress, {
+                local task = {
                     catalogue_title = catalogue_title,
                     task_id = ready.task_id, source_path = ready.source_path,
                     game_file = ready.filename, title = entry.title,
                     platform = platform, input_folder = input_folder,
                     started_at = love.timer.getTime(), include_file = ready.include_file
-                })
+                }
+                -- Pipeline requests already own their cache. Classic generation
+                -- workers must not share one cache; Classic fetch never overlaps
+                -- generation and runs platforms one at a time in a single worker.
+                if not collision and not state.pipeline then
+                    task.cache_key = cache_key_for(platform)
+                    if not cache_locks:acquire(task.cache_key, task) then collision = true end
+                end
+                if collision then
+                    channels.SKYSCRAPER_GAME_QUEUE:push(ready)
+                    break
+                end
+                table.insert(state.tasks_in_progress, task)
                 skyscraper.update_artwork_chunk(ready.platform_path, ready.include_file,
                     input_folder, platform, templates[current_template], ready.task_id, ready.filename, state.run_id)
             end

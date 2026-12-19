@@ -7,6 +7,9 @@ concurrentGeneration=3
 scrapePipelineMode=classic
 pipelineQueueCapacity=50
 pipelineBatchTarget=25
+; Pipeline only: 1 lets one fetch and one generation overlap on distinct
+; actual caches (same cache always alternates). Off until device validation.
+pipelineOverlap=0
 accentMode=muos
 accentSource=muos
 customAccent=cbaa0f

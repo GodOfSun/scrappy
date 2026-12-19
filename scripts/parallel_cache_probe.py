@@ -90,6 +90,38 @@ def select_fetch_roms(app, platform, rom_dir, count):
     return files[:count]
 
 
+def private_environment(app, cfg, provider, private):
+    """Private HOME and minimal config.ini for probe engine runs; returns (config, env)."""
+    home = private / 'home'
+    native = home / '.skyscraper'
+    native.mkdir(parents=True)
+    static = app / 'static/.skyscraper'
+    if static.is_dir():
+        for entry in static.iterdir():
+            if entry.is_file() and entry.name != 'config.ini':
+                shutil.copy2(entry, native / entry.name)
+            elif entry.name == 'resources' and entry.is_dir():
+                shutil.copytree(entry, native / entry.name)
+    # Only copy needed preference/credential fields. Never reuse live output paths.
+    test_cfg = configparser.ConfigParser(interpolation=None)
+    test_cfg.optionxform = str
+    test_cfg['main'] = {'videos': 'false', 'manuals': 'false', 'subdirs': 'false',
+                        'gameListBackup': 'false', 'unattend': 'true'}
+    for key in ('regionPrios', 'lang', 'region', 'regionFromFilename'):
+        if cfg.has_option('main', key):
+            test_cfg['main'][key] = cfg.get('main', key)
+    if cfg.has_option(provider, 'userCreds'):
+        test_cfg[provider] = {'userCreds': cfg.get(provider, 'userCreds')}
+    config = private / 'config.ini'
+    with config.open('w', encoding='utf-8') as f:
+        test_cfg.write(f)
+    shutil.copy2(config, native / 'config.ini')
+    env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home), QT_QPA_PLATFORM='offscreen', NO_COLOR='1',
+               QT_PLUGIN_PATH=str(app / 'bin/plugins'),
+               LD_LIBRARY_PATH='/usr/lib:/usr/lib/aarch64-linux-gnu:' + str(app / 'bin/libs.aarch64'))
+    return config, env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app-dir')
@@ -157,34 +189,7 @@ def main():
 
     # Credentials stay in private temporary storage, not in the report directory.
     with tempfile.TemporaryDirectory(prefix='scrappy-probe-config-') as td:
-        private = Path(td)
-        home = private / 'home'
-        native = home / '.skyscraper'
-        native.mkdir(parents=True)
-        static = app / 'static/.skyscraper'
-        if static.is_dir():
-            for entry in static.iterdir():
-                if entry.is_file() and entry.name != 'config.ini':
-                    shutil.copy2(entry, native / entry.name)
-                elif entry.name == 'resources' and entry.is_dir():
-                    shutil.copytree(entry, native / entry.name)
-        # Only copy needed preference/credential fields. Never reuse live output paths.
-        test_cfg = configparser.ConfigParser(interpolation=None)
-        test_cfg.optionxform = str
-        test_cfg['main'] = {'videos': 'false', 'manuals': 'false', 'subdirs': 'false',
-                            'gameListBackup': 'false', 'unattend': 'true'}
-        for key in ('regionPrios', 'lang', 'region', 'regionFromFilename'):
-            if cfg.has_option('main', key):
-                test_cfg['main'][key] = cfg.get('main', key)
-        if cfg.has_option(args.provider, 'userCreds'):
-            test_cfg[args.provider] = {'userCreds': cfg.get(args.provider, 'userCreds')}
-        config = private / 'config.ini'
-        with config.open('w', encoding='utf-8') as f:
-            test_cfg.write(f)
-        shutil.copy2(config, native / 'config.ini')
-        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home), QT_QPA_PLATFORM='offscreen', NO_COLOR='1',
-                   QT_PLUGIN_PATH=str(app / 'bin/plugins'),
-                   LD_LIBRARY_PATH='/usr/lib:/usr/lib/aarch64-linux-gnu:' + str(app / 'bin/libs.aarch64'))
+        config, env = private_environment(app, cfg, args.provider, Path(td))
         template = app / 'templates/Cover 2D.xml'
         binary = app / 'bin/Skyscraper.aarch64'
         if not template.is_file():

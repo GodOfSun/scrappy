@@ -30,6 +30,7 @@ end
 
 require("globals")
 local rom_paths = require("lib.rom_paths")
+local cache_lock = require("lib.cache_lock")
 
 local json = require("lib.json")
 local log = require("lib.log")
@@ -100,11 +101,14 @@ function skyscraper.restart_threads()
         })
     end
 
-    -- Wait for threads to terminate
+    -- Wait for threads to terminate. A stopped worker has returned from its
+    -- popen close, so its Skyscraper child has exited and been reaped.
+    -- Returns whether that termination was confirmed for every worker.
+    local all_stopped = false
     local timeout = 3.0
     local start_time = love.timer.getTime()
     while love.timer.getTime() - start_time < timeout do
-        local all_stopped = true
+        all_stopped = true
         if cache_thread and cache_thread:isRunning() then
             all_stopped = false
             channels.SKYSCRAPER_INPUT:push({ exit = true })
@@ -151,6 +155,7 @@ function skyscraper.restart_threads()
     -- Create and start new threads
     create_threads()
     log.write("Skyscraper threads restarted successfully")
+    return all_stopped
 end
 
 -- Returns the preferred module for a given platform
@@ -404,6 +409,12 @@ local function generate_command(config)
     -- Log the command for debugging
     log.write(string.format("Generated command: %s", command))
     return command
+end
+
+-- Actual platform cache of the config-based scrape invocations built by
+-- fetch_artwork and update_artwork_chunk (-p <platform> -c <config>, no -d).
+function skyscraper.cache_key(platform)
+    return cache_lock.resolve({platform = platform, use_config = true, config = skyscraper_config})
 end
 
 function skyscraper.run(command, input_folder, platform, op, game, metadata)

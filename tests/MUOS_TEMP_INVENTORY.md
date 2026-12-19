@@ -79,3 +79,21 @@ Preservar relatórios e imagens de evidência até encerrar a change. Não apaga
 | `/tmp/scrappy-pipeline-config-*/` | Configuração privada temporária | Remoção automática esperada; confirmar ausência |
 
 Preservar relatórios e não alterar a instalação ativa. O teste usa somente ROMs com cache e não solicita dados remotos.
+
+## Testes de bloqueio por cache (PSP/NEOGEO) — execução confirmada (18/12/2026)
+
+Comandos e resultado em `tests/platform_cache_locking_trace.md`. Total em
+`/mnt/sdcard/scrappy-lock-tests`: 702,9 MB (inventário do passo 5).
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-lock-test.tar` | Pacote dos módulos Lua, testes e probes (641.024 bytes) | Envio confirmado |
+| `/tmp/scrappy-lock-test/` | Extração isolada do pacote (732 KB; inclui `scripts/__pycache__/` gerado pelo import do probe); `scripts/cache_lock_probe.py` substituído pela versão corrigida | Execução confirmada; três suítes passaram |
+| `/mnt/sdcard/scrappy-lock-tests/probe-7s2rf6h_/` | Execução válida: `serial/` e `overlap/` com cópias dos caches, link `cache-alias`, saídas, logs e `report.json` (357,8 MB) | Concluída e aprovada (13/13 checks); preservar `report.json` |
+| `/mnt/sdcard/scrappy-lock-tests/probe-ew2ci2ke/` | Primeira tentativa, abortada pelo erro do probe após a primeira geração serial (171,3 MB) | Sem relatório; pode ser removida após confirmação |
+| `/mnt/sdcard/scrappy-lock-tests/probe-vqtal3yp/` | Execução adicional (20:48) cuja saída não foi enviada (173,8 MB) | Origem a confirmar com o usuário antes de remover |
+| `/tmp/scrappy-lock-config-*/` | HOME e configuração privados (podem conter credenciais) | Não apareceu no inventário do passo 5: removido automaticamente |
+
+Nenhuma limpeza foi executada.
+
+O probe não altera a instalação, os caches reais, as ROMs nem o catálogo. Faz uma busca online por ROM PSP escolhida em cada modo.
