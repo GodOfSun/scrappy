@@ -238,6 +238,7 @@ local state = {
 --]]
 local game_file_map = {}
 local Ledger = require("lib.scrape_ledger")
+local Pipeline = require("lib.scrape_pipeline")
 local run_sequence = 0
 
 local function summary_text()
@@ -485,6 +486,15 @@ local function scrape_platforms()
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
     state.ledger = Ledger.new(state.run_id)
+    state.pipeline = nil
+    state.pipeline_fetch_id = nil
+    if user_config:read("main", "scrapePipelineMode") == "pipeline" then
+        local function limit(key, default)
+            local value = tonumber(user_config:read("main", key))
+            return value and value >= 1 and value < math.huge and value == math.floor(value) and value or default
+        end
+        state.pipeline = Pipeline.new(limit("pipelineQueueCapacity", 50), limit("pipelineBatchTarget", 25))
+    end
     state.fetch_batches = {}
     state.include_files = {}
     state.platform_context = {}
@@ -495,7 +505,7 @@ local function scrape_platforms()
     dashboard_cached_ip = utils.get_ip_address()
 
     -- Process cached data from quickid and db
-    if user_config:read("main", "parseCache") == "1" then
+    if state.pipeline or user_config:read("main", "parseCache") == "1" then
         artwork.process_cached_data()
     end
     -- For each source = destionation pair in config, fetch and update artwork
@@ -628,7 +638,7 @@ local function scrape_platforms()
             local entry = {
                 title = game_title, game_file = rom, filename = rom,
                 source_path = source_path, platform_path = platform_path,
-                input_folder = src, platform = dest, skipped = false
+                input_folder = src, platform = dest, skipped = false, refresh = refresh
             }
             game_file_map[source_path] = entry
             state.ledger:add(entry)
@@ -638,17 +648,27 @@ local function scrape_platforms()
                 state.tasks = state.tasks - 1
                 state.failed_tasks[#state.failed_tasks + 1] = source_path
             end
+            if state.pipeline then
+                if offline_mode and not entry.outcome and not (cached_res and cached_res.title) then
+                    entry.outcome, entry.reason = "skipped", "No verified offline cache data"
+                    state.tasks = state.tasks - 1
+                    state.failed_tasks[#state.failed_tasks + 1] = source_path
+                end
+                state.pipeline:add(entry, pea_key, not needs_fetch and cached_res and cached_res.title == true)
+            end
             table.insert(game_list, entry)
 
             ::continue_rom::
         end
 
         -- Retain the original discovered source through both phases.
-        for _, entry in ipairs(game_list) do
-            table.insert(state.queued_games, entry)
+        if not state.pipeline then
+            for _, entry in ipairs(game_list) do table.insert(state.queued_games, entry) end
         end
 
-        if uncached_games and not offline_mode then
+        if state.pipeline then
+            -- Only the scheduler admits pipeline requests to the engine.
+        elseif uncached_games and not offline_mode then
             state.platform_context[platform_path] = {
                 games = game_list, -- Sorted game titles matching execution order
                 source = src,
@@ -675,6 +695,7 @@ local function scrape_platforms()
     end
 
     state.total = state.ledger:summary().total
+    if state.pipeline then state.pipeline:seal() end
     if state.total > 0 then
         state.scraping = true
         state.fetch_phase = true
@@ -682,7 +703,7 @@ local function scrape_platforms()
         -- NOTE: Do NOT clear queued_games here - it may have been populated above for cached platforms
 
         -- If no platforms need fetching, go straight to generation
-        if state.pending_platforms == 0 then
+        if not state.pipeline and state.pending_platforms == 0 then
             log.write("All games cached, starting generation phase")
             start_generation_phase()
         end
@@ -878,6 +899,7 @@ local function halt_scraping(reason)
     channels.TASK_OUTPUT:clear()
 
     log.write("Halting scraping...")
+    if state.pipeline then state.pipeline:cancel(reason and "pending" or "cancelled") end
 
     -- Restart threads to ensure clean state
     skyscraper.restart_threads()
@@ -984,6 +1006,63 @@ local function add_failed_task(game_name)
     table.insert(state.failed_tasks, game_name)
 end
 
+local function verify_pipeline_cache(entry)
+    -- Read the actual platform cache again after the worker closes its child.
+    -- Never fall back to a stale in-memory or basename-only cache hit.
+    local entries = artwork.process_cached_by_platform(utils.normalize_platform(entry.platform))
+    local resources = entries and entries[entry.source_path]
+    return resources and resources.title == true
+end
+
+local function finish_pipeline()
+    state.scraping = false
+    if dashboard_server_running then write_dashboard_state({finished = true}) end
+    scraping_window.visible = false
+    state.log = {}
+    local scraping_log = scraping_window ^ "scraping_log"
+    if scraping_log then scraping_log.text = "" end
+    show_info_window("Finished scraping", summary_text())
+    log_run_summary()
+end
+
+local function pump_pipeline()
+    local pipeline = state.pipeline
+    if not pipeline or not state.scraping or state.loading or state.pipeline_fetch_id
+        or #state.tasks_in_progress > 0 then return end
+    if pipeline:finished() then
+        if state.tasks ~= 0 then
+            halt_scraping("Pipeline task accounting mismatch")
+            show_info_window("Scraping stopped", summary_text())
+            return
+        end
+        finish_pipeline()
+        return
+    end
+    local phase, entry = pipeline:next()
+    if not phase then return end
+    state.fetch_phase = phase == "fetch"
+    local include_file, err = rom_paths.create_include({entry.filename})
+    if not include_file then
+        halt_scraping(tostring(err))
+        show_info_window("Scraping stopped", summary_text())
+        return
+    end
+    state.include_files[include_file] = true
+    if phase == "fetch" then
+        state.pipeline_fetch_id = include_file
+        state.pending_platforms = 1
+        state.ledger:register(entry, phase, include_file .. ":1")
+        skyscraper.fetch_artwork(entry.platform_path, entry.input_folder, entry.platform, nil,
+            include_file, entry.refresh, {entry.filename}, state.run_id)
+    else
+        state.ledger:register(entry, phase, include_file)
+        channels.SKYSCRAPER_GAME_QUEUE:push({game = entry.filename, filename = entry.filename,
+            source_path = entry.source_path, platform = entry.platform, input_folder = entry.input_folder,
+            platform_path = entry.platform_path, include_file = include_file, task_id = include_file,
+            run_id = state.run_id, skipped = false})
+    end
+end
+
 -- Takes the output from Skyscraper commands and updates state
 local function update_state(t)
     if t.run_id and t.run_id ~= state.run_id then
@@ -991,7 +1070,12 @@ local function update_state(t)
         return
     end
     if t.kind == "terminal" and t.run_id then
-        local entry = state.ledger and state.ledger:accept(t)
+        local entry
+        if state.pipeline then
+            entry = state.pipeline:accept_terminal(state.ledger, t, verify_pipeline_cache)
+        else
+            entry = state.ledger and state.ledger:accept(t)
+        end
         if not entry then
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
@@ -1021,6 +1105,12 @@ local function update_state(t)
         halt_scraping(t.error)
         show_info_window("Error", state.ledger and summary_text() or t.error)
         return
+    end
+    if state.scraping and state.pipeline and state.pipeline_fetch_id and t.kind == "phase_finished" and t.phase == "fetch"
+        and t.run_id == state.run_id and t.task_id == state.pipeline_fetch_id then
+        state.pipeline_fetch_id = nil
+        state.include_files[t.include_file] = nil
+        state.pending_platforms = 0
     end
     if t.log then
         table.insert(state.log, t.log)
@@ -1190,7 +1280,7 @@ local function update_state(t)
             end
 
             -- Check if finished
-            if state.scraping and state.tasks == 0 then
+            if state.scraping and state.tasks == 0 and not state.pipeline then
                 local grand_total = state.total
                 log.write(string.format("Finished scraping %d games. %d failed or skipped", grand_total,
                     #state.failed_tasks))
@@ -1849,8 +1939,10 @@ function main:update(dt)
         update_state(t)
         processed_count = processed_count + 1
     end
+    pump_pipeline()
     -- If a preview was scheduled and the user paused, generate it now
-    if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at then
+    if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at
+        and not (state.pipeline and state.scraping) then
         -- Ensure we're still on the same template that was scheduled
         if scheduled_template_index == current_template then
             generate_preview_now()
@@ -2025,7 +2117,7 @@ function main:keypressed(key)
     if not state.scraping and not info_window.visible then
         menu:keypressed(key)
     end
-    if key == "lalt" then
+    if key == "lalt" and not (state.pipeline and state.scraping) then
         sound.play("nav_confirm")
         scenes:push("settings")
     end

@@ -837,6 +837,7 @@ function artwork.process_cached_by_platform(platform, cache_folder)
     for source, id in pairs(exact_entries) do exact_entries[source] = cached_games[id] or {} end
     artwork.cached_source_ids[pea_key] = exact_entries
     log.write(string.format("Cached %d game entries for platform '%s'", utils.table_length(quick_id_entries), platform))
+    return exact_entries
 end
 
 function artwork.process_cached_data()

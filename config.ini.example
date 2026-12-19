@@ -3,6 +3,10 @@ filterTemplates=1
 parseCache=1
 sd=1
 concurrentGeneration=3
+; Internal experimental mode: classic (default) or pipeline (serial)
+scrapePipelineMode=classic
+pipelineQueueCapacity=50
+pipelineBatchTarget=25
 accentMode=muos
 accentSource=muos
 customAccent=cbaa0f

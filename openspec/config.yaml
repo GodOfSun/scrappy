@@ -1,5 +1,11 @@
 schema: spec-driven
 
+context: |
+  The RG35XX runs muOS. Direct SSH access from the agent's execution environment is blocked.
+  Do not attempt SSH connections or bypass this restriction. For device-side actions, ask the user to execute the exact commands and return the relevant output.
+  Local tests may be executed by the agent. Treat device-side verification as pending until the user's results are received; never mark unexecuted device tests as passed.
+  Record any device-side temporary files and directories created by tests in tests/MUOS_TEMP_INVENTORY.md.
+
 # Project context (optional)
 # Add only constraints that should guide OpenSpec artifacts and workflows.
 # Include constraints an agent cannot infer by reading the code.
@@ -30,3 +36,9 @@ schema: spec-driven
 #     archive:
 #       guidance:
 #         - Summarize the archive outcome before finishing
+
+operations:
+  apply:
+    guidance:
+      - Perform local checks first. For tests or file transfers on the RG35XX, provide exact commands for the user to run, including whether they belong in Windows PowerShell or the muOS SSH shell.
+      - Wait for the user's output before completing any task that requires device-side verification. Update the temporary-file inventory for each device test.

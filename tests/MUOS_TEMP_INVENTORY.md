@@ -68,3 +68,14 @@ Os dois relatórios confirmaram `source_unchanged: true`. Nenhuma limpeza foi ex
 | `/tmp/scrappy-fault-config-*/` | HOME e configuração privada do probe | Limpeza automática esperada; confirmar ausência após execução |
 
 Preservar relatórios e imagens de evidência até encerrar a change. Não apagar a instalação, ROMs originais ou cache ativo.
+
+## Testes do pipeline - execução confirmada (18/12/2026)
+
+| Caminho previsto no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-pipeline-test.tar` | Pacote dos testes Lua e probe offline | Envio confirmado |
+| `/tmp/scrappy-pipeline-test/` | Extração isolada do pacote | Execução confirmada; cinco suítes passaram |
+| `/mnt/sdcard/scrappy-pipeline-tests/probe-7bybj7vg/` | Comparação Classic/Pipeline com cópias de cache, logs, PNGs e relatório | Concluído: ambos com 2 sucessos, 0 pendências e fontes inalteradas |
+| `/tmp/scrappy-pipeline-config-*/` | Configuração privada temporária | Remoção automática esperada; confirmar ausência |
+
+Preservar relatórios e não alterar a instalação ativa. O teste usa somente ROMs com cache e não solicita dados remotos.
