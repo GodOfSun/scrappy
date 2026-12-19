@@ -2,6 +2,7 @@ local scenes            = require("lib.scenes")
 local configs           = require("helpers.config")
 local utils             = require("helpers.utils")
 local sound             = require("lib.sound")
+local ScrapeSettings    = require("lib.scrape_settings")
 
 local component         = require 'lib.gui.badr'
 local button            = require 'lib.gui.button'
@@ -119,6 +120,23 @@ end
 local function on_concurrent_change(_, idx)
   -- Save 1-based thread index directly
   user_config:insert("main", "concurrentGeneration", tostring(idx))
+  user_config:save()
+end
+
+-- Modo/lote/retomada: sempre gravam valores válidos (lib.scrape_settings).
+local function on_scrape_mode_change(_, idx)
+  user_config:insert("main", "scrapePipelineMode", ScrapeSettings.mode_value(idx))
+  user_config:save()
+end
+
+local function on_batch_change(_, idx)
+  user_config:insert("main", "pipelineBatchTarget", tostring(ScrapeSettings.batch_value(idx)))
+  user_config:save()
+end
+
+local function on_resume_toggle()
+  local enabled = user_config:read("main", "resumeJobs") ~= "0"
+  user_config:insert("main", "resumeJobs", enabled and "0" or "1")
   user_config:save()
 end
 
@@ -343,6 +361,9 @@ function settings:load()
   local igdb_creds = configs.skyscraper_config:read("igdb", "userCreds")
   igdb_key_exists = (igdb_creds ~= nil and igdb_creds ~= "" and igdb_creds ~= '""')
 
+  -- Chaves ausentes = Classic com os controles atuais; inválidas = padrão seguro.
+  local scrape_settings = ScrapeSettings.load(function(k) return user_config:read("main", k) end)
+
   -- Root container holds just the scroller; content lives inside scroller
   menu = component:root { column = true, gap = 10 * _G.scale }
   content = component { column = true, gap = 10 * _G.scale }
@@ -404,12 +425,31 @@ function settings:load()
         checked = user_config:read("main", "filterTemplates") == "1"
       }
       + label { text = 'Performance', icon = "performance" }
-      + label { text = 'Concurrent artwork generation (1-8) (Restart required):' }
+      + label { text = 'Scraping mode (applies to the next run):' }
+      + select {
+        width = w_width - 20,
+        options = {ScrapeSettings.MODE_LABELS.classic, ScrapeSettings.MODE_LABELS.consumer},
+        startIndex = ScrapeSettings.mode_index(scrape_settings.mode),
+        onChange = on_scrape_mode_change
+      }
+      + label { text = 'Classic: concurrent artwork generation (1-8) (Restart required):' }
       + select {
         width = w_width - 20,
         options = {"1", "2", "3", "4", "5", "6", "7", "8"},
-        startIndex = tonumber(user_config:read("main", "concurrentGeneration") or "3"),
+        startIndex = scrape_settings.classic_concurrency,
         onChange = on_concurrent_change
+      }
+      + label { text = 'Consumer: ROMs per batch (1 producer + 1 consumer):' }
+      + select {
+        width = w_width - 20,
+        options = ScrapeSettings.BATCH_OPTIONS,
+        startIndex = ScrapeSettings.batch_index(scrape_settings.batch),
+        onChange = on_batch_change
+      }
+      + checkbox {
+        text = 'Offer to resume interrupted jobs',
+        onToggle = on_resume_toggle,
+        checked = scrape_settings.resume
       }
       + label { text = 'Platforms', icon = "folder" }
       + (component { row = true, gap = 10 * _G.scale }

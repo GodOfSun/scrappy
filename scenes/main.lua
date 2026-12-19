@@ -249,31 +249,59 @@ local ConsolidationBatch = require("lib.consolidation_batch")
 local consolidation_work = require("lib.consolidation_work")
 local Journal = require("lib.scrape_checkpoint")
 local Resume = require("lib.scrape_resume")
--- Escolha para um job anterior incompatível ("restart" ou "cancel"). A tela de
--- decisão pertence à change de UI; sem ela, recomeça (nada é pulado, cache e
--- catálogo preservados).
-local checkpoint_choice = nil
+local ScrapeSettings = require("lib.scrape_settings")
+local Progress = require("lib.scrape_progress")
+local DashboardState = require("lib.dashboard_state")
+-- Popup de recuperação pendente (Resume.prompt) antes de iniciar o scraping.
+local recovery_prompt = nil
+local recovery_fade = 0
+-- Exceções listadas na tela pequena; a lista completa vai para o log.
+local SUMMARY_DETAIL_LIMIT = 12
 
-local function summary_text()
-    local counts, details = state.ledger:summary()
-    local text = string.format("Total: %d | Success: %d | Failed: %d | Skipped: %d | Pending: %d | Cancelled: %d",
-        counts.total, counts.success, counts.failed, counts.skipped, counts.pending, counts.cancelled)
-    if state.resumed_count and state.resumed_count > 0 then
-        text = text .. string.format("\nResumed (verified, not regenerated): %d", state.resumed_count)
-    end
-    -- "Success" é geração concluída; só "Consolidated" foi verificado no catálogo.
+local function progress_counts()
+    if not state.ledger then return nil end
+    return Progress.counts(state.ledger.entries, state.consolidation and state.consolidation.results)
+end
+
+-- Contadores por fase na janela de scraping (fonte: ledger + consolidação).
+local function refresh_progress_ui()
+    if not scraping_window or not state.ledger then return end
+    local c = progress_counts()
+    local lines = Progress.lines(c, state.stopping and "stopping" or nil)
+    local ui_cache, ui_output = scraping_window ^ "fetch_progress", scraping_window ^ "progress"
+    local ui_outcome = scraping_window ^ "outcome"
+    if ui_cache then ui_cache.text = lines.cache end
+    if ui_output then ui_output.text = lines.output end
+    if ui_outcome then ui_outcome.text = lines.outcome end
+    local bar = scraping_window ^ "progress_bar"
+    if bar then bar:setProgress(Progress.fraction(c)) end
+end
+
+-- kind: "finished" | "cancelled" | "stopped"
+local function summary_text(kind)
+    local _, details = state.ledger:summary()
     if state.consolidation then
-        local c = state.consolidation:counts()
-        text = text .. string.format("\nConsolidated: %d | Not consolidated: %d | Optional missing: %d",
-            c.consolidated, c.failed, c.optional_missing)
         for _, row in ipairs(state.consolidation:failures()) do details[#details + 1] = row end
+    end
+    local text = Progress.summary(progress_counts(), kind)
+    if state.termination_unconfirmed then
+        text = text .. "\nEngine stop not confirmed: its cache stays locked until confirmed."
+    end
+    if #details > SUMMARY_DETAIL_LIMIT then
+        local shown = {}
+        for i = 1, SUMMARY_DETAIL_LIMIT do shown[i] = details[i] end
+        shown[#shown + 1] = string.format("... %d more (see log)", #details - SUMMARY_DETAIL_LIMIT)
+        details = shown
     end
     return text .. (#details > 0 and "\n" .. table.concat(details, "\n") or "")
 end
 
-local function log_run_summary()
+local function log_run_summary(kind)
     if not state.ledger then return end
-    log.write(summary_text())
+    log.write(Progress.summary(progress_counts(), kind or state.run_status))
+    if state.consolidation then
+        for _, row in ipairs(state.consolidation:failures()) do log.write(row) end
+    end
     for _, row in ipairs(state.ledger:report()) do log.write(row) end
 end
 
@@ -371,21 +399,41 @@ local function output_profile()
         catalogue = catalogue_path or "", output = output_path or ""})
 end
 
-local function open_checkpoint()
-    close_checkpoint(false)
-    state.resumed_count = 0
+local function checkpoint_journal()
     local dir = WORK_DIR .. "/data/checkpoints"
     if not nativefs.getInfo(dir) then nativefs.createDirectory(dir) end
-    local journal = Journal.new(dir .. "/scrape-job")
+    return Journal.new(dir .. "/scrape-job")
+end
+
+local function read_scrape_settings()
+    return ScrapeSettings.load(function(key) return user_config:read("main", key) end)
+end
+
+-- Somente leitura: a escolha que a próxima execução exige (nil = nenhuma).
+local function peek_recovery()
+    local journal = checkpoint_journal()
+    local loaded, warning = journal:load()
+    local settings = read_scrape_settings()
+    return Resume.prompt(Resume.decide(loaded, warning, output_profile(), {resume = settings.resume}))
+end
+
+-- choice (do popup de recuperação): "resume" | "fresh" | "restart" | nil.
+local function open_checkpoint(choice)
+    close_checkpoint(false)
+    state.resumed_count = 0
+    local journal = checkpoint_journal()
     local loaded, warning = journal:load()
     local profile = output_profile()
     local decision = Resume.decide(loaded, warning, profile,
-        {resume = user_config:read("main", "resumeJobs") ~= "0"})
+        {resume = not state.settings or state.settings.resume})
     if decision.reason then log.write("Checkpoint: " .. decision.reason) end
-    local choice = nil
     if decision.action == "decision" then
-        choice = checkpoint_choice or "restart"
-        log.write("Checkpoint: previous job incompatible, choice: " .. choice)
+        -- Nunca uma retomada sem qualificação: re-planeja do zero (nada é
+        -- pulado; cache e catálogo preservados).
+        choice = "restart"
+        log.write("Checkpoint: previous job incompatible, choice: restart")
+    elseif decision.action == "resume" then
+        log.write("Checkpoint: compatible previous job, choice: " .. tostring(choice or "resume"))
     end
     local job, err = Resume.start(journal, decision, profile, choice)
     if not job then
@@ -393,6 +441,7 @@ local function open_checkpoint()
         return nil, err
     end
     log.write(string.format("Checkpoint job %s (%s)", job.data.job_id, job.action))
+    state.recovery = {action = job.action, resumed = 0}
     return job
 end
 
@@ -611,9 +660,21 @@ local function cache_key_for(platform)
 end
 
 -- Main function to scrape selected platforms
-local function scrape_platforms()
+local function scrape_platforms(recovery_choice)
     sound.play("nav_confirm")
     log.write("Scraping artwork")
+
+    -- Configurações validadas: valor inválido nunca inicia uma execução; o
+    -- valor válido é restaurado no config.ini.
+    local settings, warnings = read_scrape_settings()
+    if #warnings > 0 then
+        for _, w in ipairs(warnings) do log.write("Settings: " .. w) end
+        user_config:insert("main", "scrapePipelineMode", settings.mode)
+        user_config:insert("main", "pipelineBatchTarget", tostring(settings.batch))
+        user_config:save()
+    end
+    log.write(string.format("Scrape mode: %s (batch %d, resume %s)", settings.mode, settings.batch,
+        settings.resume and "on" or "off"))
 
     -- Check network connection before starting
     if not offline_mode and not wifi.is_connected() then
@@ -659,15 +720,20 @@ local function scrape_platforms()
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
     state.ledger = Ledger.new(state.run_id)
+    state.settings = settings
+    state.stopping = false
+    state.run_status = nil
+    state.termination_unconfirmed = false
+    state.recovery = nil
+    state.progress_timer = 0
+    if scraping_window then scraping_window.title = "Scraping in progress" end
     -- Journal persistente: retoma um job compatível interrompido, revalidando
     -- fonte, perfil e arte publicada antes de pular qualquer ROM.
-    state.checkpoint = open_checkpoint()
+    state.checkpoint = open_checkpoint(recovery_choice)
     -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
     -- padrão 25) publicados com verificação; o resto sai no flush final.
     do
-        local target = tonumber(user_config:read("main", "pipelineBatchTarget"))
-        if not (target and target >= 1 and target < math.huge and target == math.floor(target)) then target = 25 end
-        state.consolidation = new_consolidation(target)
+        state.consolidation = new_consolidation(settings.batch)
         state.work_dirs = {}
         local _, output_path = skyscraper_config:get_paths()
         output_path = output_path and utils.strip_quotes(output_path) or ""
@@ -681,15 +747,11 @@ local function scrape_platforms()
     state.cache_keys = {}
     state.pipeline = nil
     state.pipeline_fetch_id = nil
-    if user_config:read("main", "scrapePipelineMode") == "pipeline" then
-        local function limit(key, default)
-            local value = tonumber(user_config:read("main", key))
-            return value and value >= 1 and value < math.huge and value == math.floor(value) and value or default
-        end
-        -- pipelineOverlap=1 lets one fetch and one generation run at once on
-        -- distinct actual caches; otherwise the pipeline stays serial.
-        state.pipeline = Pipeline.new(limit("pipelineQueueCapacity", 50), limit("pipelineBatchTarget", 25),
-            cache_locks, user_config:read("main", "pipelineOverlap") == "1")
+    if settings.mode == "consumer" then
+        -- Consumer: um produtor (fetch) e um consumidor (geração). Com
+        -- pipelineOverlap=1 os dois rodam ao mesmo tempo em caches distintos;
+        -- senão o pipeline fica serial. concurrentGeneration não se aplica.
+        state.pipeline = Pipeline.new(settings.queue, settings.batch, cache_locks, settings.overlap)
     end
     state.fetch_batches = {}
     state.include_files = {}
@@ -831,6 +893,7 @@ local function scrape_platforms()
                     state.ledger:add(entry)
                     if state.pipeline then state.pipeline:add(entry, cache_key_for(dest), true) end
                     state.resumed_count = state.resumed_count + 1
+                    if state.recovery then state.recovery.resumed = state.resumed_count end
                     goto continue_rom
                 elseif verdict ~= "pending" then
                     log.write(string.format("Checkpoint: %s needs %s", source_path, verdict))
@@ -856,7 +919,9 @@ local function scrape_platforms()
             local entry = {
                 title = game_title, game_file = rom, filename = rom,
                 source_path = source_path, platform_path = platform_path,
-                input_folder = src, platform = dest, skipped = false, refresh = refresh
+                input_folder = src, platform = dest, skipped = false, refresh = refresh,
+                -- Cache já utilizável: pronto sem download de rede.
+                cache_hit = not needs_fetch and cached_res ~= nil and cached_res.title == true
             }
             game_file_map[source_path] = entry
             state.ledger:add(entry)
@@ -927,10 +992,7 @@ local function scrape_platforms()
         end
 
         if scraping_window then
-            local ui_progress = scraping_window ^ "progress"
-            if ui_progress then
-                ui_progress.text = string.format("Generating: %d / %d", (state.total - state.tasks), state.total)
-            end
+            refresh_progress_ui()
             scraping_window.visible = true
             scraping_window.fade = 0 -- Reset fade transition
         end
@@ -982,57 +1044,27 @@ local function write_dashboard_state(extra)
         if ui_source then data.source = ui_source.text end
     end
 
-    -- Build JSON manually without json library
-    local function escape_json_str(s)
-        if not s then return "" end
-        return s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
-    end
-
-    local parts = {}
-    parts[#parts + 1] = string.format('"scraping":%s', data.scraping and "true" or "false")
-    parts[#parts + 1] = string.format('"phase":"%s"', escape_json_str(data.phase))
-    parts[#parts + 1] = string.format('"platform":"%s"', escape_json_str(data.platform or "N/A"))
-    parts[#parts + 1] = string.format('"game":"%s"', escape_json_str(data.game or "N/A"))
-    parts[#parts + 1] = string.format('"source":"%s"', escape_json_str(data.source or "N/A"))
-    parts[#parts + 1] = string.format('"fetch_progress":"%s"', escape_json_str(data.fetch_progress))
-    parts[#parts + 1] = string.format('"eta":"%s"', escape_json_str(data.eta))
-    parts[#parts + 1] = string.format('"elapsed":"%s"', escape_json_str(data.elapsed))
-    parts[#parts + 1] = string.format('"gen_done":%d', data.gen_done)
-    parts[#parts + 1] = string.format('"gen_total":%d', data.gen_total)
-    parts[#parts + 1] = string.format('"pending_platforms":%d', data.pending_platforms)
-
-    -- Add theme and accent for live updates
-    local theme_name = theme:get_current_name() or "dark"
+    -- Theme and accent for live updates
+    data.theme = theme:get_current_name() or "dark"
     local accent_color = configs.user_config:read("main", "customAccent") or "cbaa0f"
     local accent_mode = tostring(configs.user_config:read("main", "accentMode") or "muos"):lower()
     if accent_mode == "muos" then
         accent_color = theme:read("button", "BUTTON_FOCUS") or "cbaa0f"
     end
-    parts[#parts + 1] = string.format('"theme":"%s"', escape_json_str(theme_name))
-    parts[#parts + 1] = string.format('"accent":"%s"', escape_json_str(accent_color))
+    data.accent = accent_color
 
-    if data.shutdown then
-        parts[#parts + 1] = '"shutdown":true'
+    -- v2 (aditivo): contadores por fase e estado de recuperação do ledger.
+    if data.status == nil then
+        if data.finished then data.status = "finished"
+        elseif state.stopping then data.status = "stopping"
+        elseif state.scraping then data.status = "running"
+        else data.status = state.run_status or "idle" end
     end
-    if data.finished then
-        parts[#parts + 1] = '"finished":true'
-    end
+    if data.mode == nil then data.mode = state.settings and state.settings.mode or nil end
+    if data.counts == nil then data.counts = progress_counts() end
+    if data.recovery == nil then data.recovery = state.recovery end
 
-    -- Failed tasks array
-    local failed_items = {}
-    for _, f in ipairs(data.failed) do
-        failed_items[#failed_items + 1] = '"' .. escape_json_str(f) .. '"'
-    end
-    parts[#parts + 1] = '"failed":[' .. table.concat(failed_items, ',') .. ']'
-
-    -- Logs array
-    local log_items = {}
-    for _, l in ipairs(data.logs) do
-        log_items[#log_items + 1] = '"' .. escape_json_str(l) .. '"'
-    end
-    parts[#parts + 1] = '"logs":[' .. table.concat(log_items, ',') .. ']'
-
-    local json_str = '{' .. table.concat(parts, ',') .. '}'
+    local json_str = DashboardState.encode(data)
 
     local f = io.open(dashboard_state_file, "w")
     if f then
@@ -1128,9 +1160,15 @@ local function halt_scraping(reason)
     -- Restart threads to ensure clean state. Caches held by interrupted
     -- children are released only if their termination is confirmed.
     cache_locks:settle(skyscraper.restart_threads())
+    state.termination_unconfirmed = cache_locks:suspended()
     for name in pairs(state.include_files or {}) do os.remove(name) end
     state.include_files = {}
 
+    -- Execução parcial nunca é marcada como concluída.
+    local kind = reason and "stopped" or "cancelled"
+    state.run_status = kind
+    state.stopping = false
+    if scraping_window then scraping_window.title = "Scraping in progress" end
     state.scraping = false
     state.loading = false
     state.fetch_phase = true
@@ -1141,7 +1179,7 @@ local function halt_scraping(reason)
         local counts, details = state.ledger:summary()
         state.failed_tasks = details
         state.total = counts.total
-        log_run_summary()
+        log_run_summary(kind)
     end
     state.tasks = 0
     state.run_id = nil
@@ -1155,7 +1193,19 @@ local function halt_scraping(reason)
     if dashboard_server_running then
         write_dashboard_state()
     end
-    if not reason and state.ledger then show_info_window("Scraping cancelled", summary_text()) end
+    if not reason and state.ledger then show_info_window("Scraping cancelled", summary_text("cancelled")) end
+end
+
+-- Cancelamento cooperativo: mostra "parando" e só encerra os processos no
+-- quadro seguinte, para a UI exibir o estado antes da espera pelo término.
+local function request_stop()
+    if not state.scraping or state.stopping then return end
+    state.stopping = true
+    state.stop_frames = 2
+    log.write("Stop requested: stopping safely")
+    if scraping_window then scraping_window.title = "Stopping safely..." end
+    refresh_progress_ui()
+    if dashboard_server_running then write_dashboard_state() end
 end
 
 -- Consolidates and transitions to generation phase, dividing work into chunks for thread workers
@@ -1166,15 +1216,7 @@ function start_generation_phase()
 
     log.write(string.format("Transitioning to GENERATION PHASE with %d remaining ROMs", state.tasks))
 
-    -- Update UI
-    local ui_progress = scraping_window ^ "progress"
-    if ui_progress then
-        ui_progress.text = string.format("Generating: %d / %d", (state.total - state.tasks), state.total)
-    end
-    local ui_progress_bar = scraping_window ^ "progress_bar"
-    if ui_progress_bar and state.total > 0 then
-        ui_progress_bar:setProgress((state.total - state.tasks) / state.total)
-    end
+    refresh_progress_ui()
 
     -- A generation request has exactly one source. Parallel workers remain;
     -- the single-ROM include prevents a display title from ambiguously identifying
@@ -1217,8 +1259,9 @@ function start_generation_phase()
         end
 
         close_checkpoint(true)
-        show_info_window("Finished scraping", summary_text())
-        log_run_summary()
+        state.run_status = "finished"
+        show_info_window("Finished scraping", summary_text("finished"))
+        log_run_summary("finished")
     end
 end
 
@@ -1251,8 +1294,9 @@ local function finish_pipeline()
     state.log = {}
     local scraping_log = scraping_window ^ "scraping_log"
     if scraping_log then scraping_log.text = "" end
-    show_info_window("Finished scraping", summary_text())
-    log_run_summary()
+    state.run_status = "finished"
+    show_info_window("Finished scraping", summary_text("finished"))
+    log_run_summary("finished")
 end
 
 local function pump_pipeline()
@@ -1263,7 +1307,7 @@ local function pump_pipeline()
     if fetch_idle and generation_idle and pipeline:finished() then
         if state.tasks ~= 0 then
             halt_scraping("Pipeline task accounting mismatch")
-            show_info_window("Scraping stopped", summary_text())
+            show_info_window("Scraping stopped", summary_text("stopped"))
             return
         end
         finish_pipeline()
@@ -1276,7 +1320,7 @@ local function pump_pipeline()
     local include_file, err = rom_paths.create_include({entry.filename})
     if not include_file then
         halt_scraping(tostring(err))
-        show_info_window("Scraping stopped", summary_text())
+        show_info_window("Scraping stopped", summary_text("stopped"))
         return
     end
     state.include_files[include_file] = true
@@ -1314,6 +1358,12 @@ local function update_state(t)
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
         end
+        -- Contadores por fase: só eventos terminais correlacionados (no
+        -- Consumer, o fetch já foi rebaixado se o cache não foi verificado).
+        if t.outcome == "success" then
+            if t.phase == "fetch" then entry.downloaded = true else entry.generated = true end
+        end
+        state.progress_dirty = true
         if state.checkpoint then
             if t.phase == "fetch" and t.outcome == "success" and state.pipeline then
                 -- accept_terminal já rebaixou um fetch sem cache persistido verificado.
@@ -1335,7 +1385,7 @@ local function update_state(t)
         if t.category == "infrastructure" or t.category == "rate_limit" or t.category == "transient"
             or t.outcome == "cancelled" then
             halt_scraping(t.error or "Scrape stopped")
-            show_info_window("Scraping stopped", summary_text())
+            show_info_window("Scraping stopped", summary_text("stopped"))
             return
         end
         if t.phase == "fetch" then return end
@@ -1347,7 +1397,7 @@ local function update_state(t)
         end
         state.error = t.error
         halt_scraping(t.error)
-        show_info_window("Error", state.ledger and summary_text() or t.error)
+        show_info_window("Error", state.ledger and summary_text("stopped") or t.error)
         return
     end
     if state.scraping and state.pipeline and state.pipeline_fetch_id and t.kind == "phase_finished" and t.phase == "fetch"
@@ -1386,15 +1436,7 @@ local function update_state(t)
         if t.log then
             local current, total = t.log:match("#(%d+)/(%d+)")
             if current and total then
-                local ui_fetch_progress = scraping_window ^ "fetch_progress"
-                if ui_fetch_progress then
-                    ui_fetch_progress.text = string.format("Fetching: %s / %s", current, total)
-                end
-                local ui_progress_bar = scraping_window ^ "progress_bar"
-                if ui_progress_bar and tonumber(total) > 0 then
-                    ui_progress_bar:setProgress(tonumber(current) / tonumber(total))
-                end
-                
+                -- Só alimenta o ETA; os contadores vêm do ledger, não do log.
                 local ui_eta_label = scraping_window ^ "eta_label"
                 if ui_eta_label and state.phase_start_time then
                     local elapsed = love.timer.getTime() - state.phase_start_time
@@ -1509,14 +1551,7 @@ local function update_state(t)
                 add_failed_task(t.source_path or t.title)
             end
 
-            -- Update UI
-            if ui_progress then
-                ui_progress.text = string.format("Generating: %d / %d", (state.total - state.tasks), state.total)
-            end
-            local ui_progress_bar = scraping_window ^ "progress_bar"
-            if ui_progress_bar and state.total > 0 then
-                ui_progress_bar:setProgress((state.total - state.tasks) / state.total)
-            end
+            state.progress_dirty = true
 
             local ui_eta_label = scraping_window ^ "eta_label"
             if ui_eta_label and state.phase_start_time then
@@ -1557,8 +1592,9 @@ local function update_state(t)
                     scraping_log.text = ""
                 end
                 -- Show success message
-                show_info_window("Finished scraping", summary_text())
-                log_run_summary()
+                state.run_status = "finished"
+                show_info_window("Finished scraping", summary_text("finished"))
+                log_run_summary("finished")
             end
         end
     end
@@ -1577,6 +1613,111 @@ end
 local function on_scrape_mode_change(_, idx)
     current_scrape_mode = idx
     scrape_missing_only = current_scrape_mode == 2
+end
+
+-- "Start Scraping": com um job interrompido, pergunta antes (retomar é o padrão).
+local function request_scrape()
+    local ok, prompt = pcall(peek_recovery)
+    if not ok then
+        log.write("Checkpoint: recovery check failed: " .. tostring(prompt))
+        prompt = nil
+    end
+    if prompt then
+        sound.play("nav_confirm")
+        recovery_prompt = prompt
+        recovery_fade = 0
+        log.write("Checkpoint: interrupted job found (" .. prompt.kind .. "), asking user")
+        return
+    end
+    scrape_platforms()
+end
+
+-- action: "a" (padrão), "x" (execução nova, só job compatível) ou "b" (cancelar)
+local function answer_recovery(action)
+    local prompt = recovery_prompt
+    if not prompt then return false end
+    local choice
+    if action == "a" then
+        choice = prompt.default
+    elseif action == "x" and prompt.kind == "resume" then
+        choice = "fresh"
+    elseif action == "b" then
+        choice = "cancel"
+    else
+        return true
+    end
+    recovery_prompt = nil
+    log.write("Checkpoint: user chose " .. choice)
+    if choice == "cancel" then
+        sound.play("nav_back")
+        return true
+    end
+    scrape_platforms(choice)
+    return true
+end
+
+local function draw_recovery_popup()
+    local prompt = recovery_prompt
+    if not prompt then recovery_fade = 0; return end
+    recovery_fade = recovery_fade + (1 - recovery_fade) * 20 * love.timer.getDelta()
+    if recovery_fade > 0.999 then recovery_fade = 1 end
+
+    local sw, sh = love.graphics.getWidth(), love.graphics.getHeight()
+    local font = love.graphics.getFont()
+    local font_h = font:getHeight()
+    local s = _G.scale
+
+    local title, msg, buttons
+    if prompt.kind == "resume" then
+        title = "Interrupted job found"
+        msg = string.format("A previous scrape stopped before finishing (%d ROMs tracked).\n"
+            .. "Resume skips only ROMs whose published artwork is verified unchanged.", prompt.rows or 0)
+        buttons = {{button_a_icon, "Resume"}, {button_x_icon, "Start fresh"}, {button_b_icon, "Cancel"}}
+    else
+        title = "Previous job is incompatible"
+        msg = "The interrupted job used different ROMs or output settings, so it cannot be resumed.\n"
+            .. "Re-plan scrapes everything again; cache and catalogue are kept."
+        buttons = {{button_a_icon, "Re-plan from scratch"}, {button_b_icon, "Cancel"}}
+    end
+
+    love.graphics.push()
+    love.graphics.origin()
+    love.graphics.setColor(0, 0, 0, 0.8 * recovery_fade)
+    love.graphics.rectangle("fill", 0, 0, sw, sh)
+    local popup_scale = 0.85 + 0.15 * recovery_fade
+    love.graphics.translate(sw / 2, sh / 2)
+    love.graphics.scale(popup_scale, popup_scale)
+    love.graphics.translate(-sw / 2, -sh / 2)
+
+    local box_w = math.min(sw - (40 * s), 560 * s)
+    local _, lines = font:getWrap(msg, box_w - (30 * s))
+    local title_h = font_h + (30 * s)
+    local box_h = #lines * font_h + title_h + (45 * s) + (30 * s)
+    local box_x, box_y = (sw - box_w) / 2, (sh - box_h) / 2
+
+    love.graphics.setColor(0.18, 0.18, 0.18, 1)
+    love.graphics.rectangle("fill", box_x, box_y, box_w, box_h, 8 * s, 8 * s)
+    love.graphics.setColor(0.4, 0.4, 0.4, 1)
+    love.graphics.rectangle("line", box_x, box_y, box_w, box_h, 8 * s, 8 * s)
+    love.graphics.setColor(1, 1, 1, 1)
+    love.graphics.printf(title, box_x, box_y + (15 * s), box_w, "center")
+    love.graphics.printf(msg, box_x + (15 * s), box_y + title_h, box_w - (30 * s), "center")
+
+    local icon_size, gap, pad = 24 * s, 24 * s, 6 * s
+    local total_w = -gap
+    for _, b in ipairs(buttons) do total_w = total_w + icon_size + pad + font:getWidth(b[2]) + gap end
+    local x = box_x + (box_w - total_w) / 2
+    local btn_y = box_y + box_h - (45 * s)
+    for _, b in ipairs(buttons) do
+        local img = b[1]
+        if img then
+            local iw, ih = img:getDimensions()
+            love.graphics.draw(img, x, btn_y, 0, icon_size / iw, icon_size / ih)
+        end
+        love.graphics.print(b[2], x + icon_size + pad, btn_y + (icon_size - font_h) / 2)
+        x = x + icon_size + pad + font:getWidth(b[2]) + gap
+    end
+    love.graphics.pop()
 end
 
 -- Loads templates in the templates/ dir
@@ -1820,7 +1961,7 @@ function main:load()
     } + button {
         text = "Start Scraping",
         width = w_width * 0.5 - 30,
-        onClick = scrape_platforms,
+        onClick = function() request_scrape() end,
         onFocus = function() on_output_focus("box") end
     } + label {
         text = "Available Outputs:"
@@ -1864,13 +2005,18 @@ function main:load()
         max_width = info_width
     } + label {
         id = "fetch_progress",
-        text = "Fetching: 0 / 0",
+        text = "Cache-ready: 0/0 (0 downloaded, 0 cached)",
         icon = "downloading",
         max_width = info_width
     } + label {
         id = "progress",
-        text = "Generating: 0 / 0",
+        text = "Generated: 0 | Consolidated: 0",
         icon = "generating",
+        max_width = info_width
+    } + label {
+        id = "outcome",
+        text = "Done: 0/0 | Failed: 0 | Skipped: 0",
+        icon = "square_check",
         max_width = info_width
     } + label {
         id = "scraper_source",
@@ -1939,7 +2085,8 @@ function main:load()
     } + canvasComponent2 + infoComponent) + output_log {
         id = "scraping_log",
         width = w_width * 0.85,
-        height = 100 * _G.scale
+        -- 80 (antes 100): espaço para a linha de resultado em 640x480.
+        height = 80 * _G.scale
     } + component {
         id = "dashboard_hint",
         width = w_width * 0.85,
@@ -2202,23 +2349,39 @@ function main:update(dt)
         wifi_connected = wifi.is_connected()
     end
 
-    -- Process game queue FIRST to ensure all "found" games are registered 
-    -- before we process any "completed" signals in the output loop below.
-    process_game_queue()
+    -- Parada cooperativa: nada novo é admitido; depois de a tela mostrar
+    -- "Stopping safely...", encerra os processos e reconcilia o checkpoint.
+    if state.stopping and state.scraping then
+        state.stop_frames = (state.stop_frames or 0) - 1
+        if state.stop_frames <= 0 then halt_scraping() end
+    else
+        -- Process game queue FIRST to ensure all "found" games are registered
+        -- before we process any "completed" signals in the output loop below.
+        process_game_queue()
 
-    -- Drain output messages from Skyscraper
-    -- This prevents message pile-up while avoiding UI freeze if volume is high
-    local processed_count = 0
-    while processed_count < 50 do
-        local t = channels.SKYSCRAPER_OUTPUT:pop()
-        if not t then
-            break
+        -- Drain output messages from Skyscraper
+        -- This prevents message pile-up while avoiding UI freeze if volume is high
+        local processed_count = 0
+        while processed_count < 50 do
+            local t = channels.SKYSCRAPER_OUTPUT:pop()
+            if not t then
+                break
+            end
+            update_state(t)
+            processed_count = processed_count + 1
         end
-        update_state(t)
-        processed_count = processed_count + 1
+        pump_pipeline()
     end
-    pump_pipeline()
-    if state.scraping then checkpoint_flush() end
+    if state.scraping then
+        checkpoint_flush()
+        -- Contadores: no máximo 4x/s com evento novo (custo O(ROMs) no
+        -- aparelho); consolidações em lote também mudam os contadores.
+        state.progress_timer = (state.progress_timer or 0) + dt
+        if (state.progress_dirty and state.progress_timer >= 0.25) or state.progress_timer >= 1 then
+            state.progress_timer, state.progress_dirty = 0, false
+            refresh_progress_ui()
+        end
+    end
     -- If a preview was scheduled and the user paused, generate it now
     if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at
         and not (state.pipeline and state.scraping) then
@@ -2300,8 +2463,10 @@ function main:draw()
     info_window:draw()
     scraping_window:draw()
     draw_core_reminder_popup()
-    
+    draw_recovery_popup()
+
     local popup_active = info_window.visible or scraping_window.visible or showing_core_reminder
+        or recovery_prompt ~= nil
     if footer and not popup_active then
         footer:draw()
     end
@@ -2371,6 +2536,11 @@ function main:draw()
 end
 
 function main:keypressed(key)
+    if recovery_prompt then
+        local map = {["return"] = "a", escape = "b", x = "x"}
+        if map[key] then answer_recovery(map[key]) end
+        return
+    end
     if key == "escape" or key == "return" then
         if showing_core_reminder then
             sound.play("nav_back")
@@ -2381,8 +2551,8 @@ function main:keypressed(key)
                 info_window.visible = false
                 if dashboard_server_running then toggle_dashboard_server() end
             elseif state.scraping then
-                sound.play("nav_back")
-                halt_scraping()
+                if not state.stopping then sound.play("nav_back") end
+                request_stop()
             else
                 sound.play("nav_back")
                 quit_pending = true
@@ -2403,6 +2573,10 @@ function main:keypressed(key)
 end
 
 function main:gamepadpressed(joystick, button)
+    if recovery_prompt then
+        if button == "a" or button == "b" or button == "x" then answer_recovery(button) end
+        return true
+    end
     -- Map 'b' button to back/cancel/escape action
     if button == "b" then
         if showing_core_reminder then
@@ -2416,8 +2590,8 @@ function main:gamepadpressed(joystick, button)
             info_window.visible = false
             if dashboard_server_running then toggle_dashboard_server() end
         elseif state.scraping then
-            sound.play("nav_back")
-            halt_scraping()
+            if not state.stopping then sound.play("nav_back") end
+            request_stop()
         elseif scraping_window.visible then
             sound.play("nav_back")
             scraping_window.visible = false

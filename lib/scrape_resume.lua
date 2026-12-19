@@ -63,6 +63,24 @@ function M.decide(loaded, warning, profile, opts)
         reason = warning == "corrupt" and "latest checkpoint unreadable; resuming previous valid generation" or nil}
 end
 
+-- Escolha a oferecer ao usuário antes de iniciar (nil = iniciar direto).
+--   resume        job compatível: Retomar (padrão), Execução nova ou Cancelar
+--   incompatible  ROMs/saída mudaram: Re-planejar do zero ou Cancelar; nunca
+--                 uma retomada sem qualificação
+function M.prompt(decision)
+    if not decision then return nil end
+    if decision.action == "resume" then
+        local rows = 0
+        for _ in pairs(decision.previous and decision.previous.rows or {}) do rows = rows + 1 end
+        return {kind = "resume", default = "resume", options = {"resume", "fresh", "cancel"}, rows = rows,
+            reason = decision.reason}
+    elseif decision.action == "decision" then
+        return {kind = "incompatible", default = "restart", options = {"restart", "cancel"},
+            reason = decision.reason}
+    end
+    return nil
+end
+
 -- Classifica uma ROM do job anterior contra a evidência atual.
 --   skip     consolidada, fonte inalterada e todas as saídas registradas conferem
 --   repair   consolidada, mas alguma saída sumiu ou mudou: gera e publica de novo
@@ -96,8 +114,12 @@ function M.start(journal, decision, profile, choice, opts)
     if not journal.loaded then return nil, "checkpoint not loaded" end
     if active[journal.path] then return nil, "checkpoint already owned by an active job" end
     local action = decision.action
+    if choice == "cancel" then return nil, "cancelled by user" end
     if action == "decision" then
         if choice ~= "restart" then return nil, "recovery decision required" end
+        action = "restart"
+    elseif action == "resume" and choice == "fresh" then
+        -- Execução nova explícita: nada é pulado; cache e catálogo intactos.
         action = "restart"
     end
     local data

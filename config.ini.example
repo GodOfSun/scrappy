@@ -2,14 +2,19 @@
 filterTemplates=1
 parseCache=1
 sd=1
+; Classic only: parallel artwork generation workers (1-8)
 concurrentGeneration=3
-; Internal experimental mode: classic (default) or pipeline (serial)
+; Scraping mode: classic (default) or consumer (experimental, opt-in;
+; one producer + one consumer). "pipeline" is accepted as consumer.
 scrapePipelineMode=classic
 pipelineQueueCapacity=50
+; Consumer: ROMs per published batch (1-50, default 25). Invalid -> 25.
 pipelineBatchTarget=25
-; Pipeline only: 1 lets one fetch and one generation overlap on distinct
+; Consumer only: 1 lets one fetch and one generation overlap on distinct
 ; actual caches (same cache always alternates). Off until device validation.
 pipelineOverlap=0
+; 1 (default) offers to resume an interrupted compatible job; 0 always starts fresh
+resumeJobs=1
 accentMode=muos
 accentSource=muos
 customAccent=cbaa0f

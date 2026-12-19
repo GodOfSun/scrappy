@@ -825,16 +825,25 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
             const active = document.getElementById('activeContent');
             const idle = document.getElementById('idleOverlay');
 
+            const c = d.counts || {};
+            const status = d.status || (d.finished ? 'finished' : (d.scraping ? 'running' : 'idle'));
             if (!d.scraping) {
                 active.style.display = 'none';
                 idle.classList.add('visible');
-                if (d.finished) {
-                    document.getElementById('idleIcon').innerHTML = '<span class="material-symbols-rounded" style="font-size:2.5rem">check_circle</span>';
-                    document.getElementById('idleTitle').textContent = 'Scraping Complete!';
+                const partial = status === 'cancelled' || status === 'stopped';
+                if (d.finished || partial) {
+                    const icon = partial ? 'cancel' : 'check_circle';
+                    document.getElementById('idleIcon').innerHTML = '<span class="material-symbols-rounded" style="font-size:2.5rem">' + icon + '</span>';
+                    document.getElementById('idleTitle').textContent = partial
+                        ? (status === 'cancelled' ? 'Scraping Cancelled (partial run)' : 'Scraping Stopped (partial run)')
+                        : 'Scraping Complete!';
                     const total = d.gen_total || 0;
                     const failed = d.failed || [];
-                    document.getElementById('idleText').textContent =
-                        'Scraped ' + total + ' games, ' + failed.length + ' failed.';
+                    document.getElementById('idleText').textContent = d.legacy
+                        ? 'Scraped ' + total + ' games, ' + failed.length + ' failed.'
+                        : (c.completed || 0) + ' of ' + (c.total || 0) + ' ROMs verified in catalogue, '
+                            + (c.failed || 0) + ' failed, ' + (c.skipped || 0) + ' skipped'
+                            + ((c.pending || 0) > 0 ? ', ' + c.pending + ' not processed' : '') + '.';
 
                     // Show failed games list on the completion screen
                     const idleFailedSection = document.getElementById('idleFailedSection');
@@ -890,19 +899,33 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
                 statPhase.title = 'Generating';
             }
 
-            // Progress ring
-            const total = d.gen_total || 1;
-            const done = d.gen_done || 0;
+            // Phase counters (v2): authoritative counts from Scrappy, not the log.
+            if (!d.legacy) {
+                phaseSubDetail.textContent = 'Cache-ready ' + (c.cache_ready || 0)
+                    + ' (' + (c.downloaded || 0) + ' downloaded, ' + (c.cache_hits || 0) + ' cached)'
+                    + ' | Generated ' + (c.generated || 0) + ' | Consolidated ' + (c.consolidated || 0)
+                    + ((c.resumed || 0) > 0 ? ' | Resumed ' + c.resumed : '');
+                statPhase.textContent = d.mode === 'consumer' ? 'Consumer' : 'Classic';
+                statPhase.title = 'Scraping mode';
+            }
+            if (status === 'stopping') {
+                phaseTitle.textContent = 'Stopping safely...';
+                phaseDetail.textContent = 'Waiting for the engine to stop; this run will not be marked complete.';
+            }
+
+            // Progress ring: ROMs with a terminal outcome / total
+            const total = d.legacy ? (d.gen_total || 1) : (c.total || 1);
+            const done = d.legacy ? (d.gen_done || 0) : ((c.total || 0) - (c.pending || 0));
             const pct = Math.min(100, Math.round((done / total) * 100));
             const offset = CIRCUMFERENCE - (pct / 100) * CIRCUMFERENCE;
             document.getElementById('progressRing').style.strokeDashoffset = offset;
             document.getElementById('ringPct').textContent = pct;
             document.getElementById('progressBar').style.width = pct + '%';
 
-            // Stats
-            document.getElementById('statTotal').textContent = d.gen_total || 0;
-            document.getElementById('statDone').textContent = done;
-            document.getElementById('statFailed').textContent = (d.failed || []).length;
+            // Stats: Done = verified in catalogue (v2); failures counted once.
+            document.getElementById('statTotal').textContent = d.legacy ? (d.gen_total || 0) : (c.total || 0);
+            document.getElementById('statDone').textContent = d.legacy ? done : (c.completed || 0);
+            document.getElementById('statFailed').textContent = d.legacy ? (d.failed || []).length : (c.failed || 0);
 
             // Current game
             const curPlatform = document.getElementById('curPlatform');
@@ -1010,7 +1033,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
         try:
             while True:
                 state = read_state_file()
-                
+
                 # Ensure theme/accent from command line are the default if not in state
                 # This allows live updates if Scrappy starts writing them to the JSON
                 if "theme" not in state:
@@ -1037,6 +1060,74 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             pass  # Client disconnected
 
 
+COUNT_KEYS = ("total", "cache_ready", "downloaded", "cache_hits", "generated", "consolidated",
+              "resumed", "completed", "failed", "skipped", "cancelled", "pending")
+STATUSES = ("idle", "running", "stopping", "finished", "cancelled", "stopped")
+# Only these fields reach the browser; anything else in the state file
+# (configuration, credentials, future internals) is dropped.
+STRING_FIELDS = ("phase", "platform", "game", "source", "fetch_progress", "eta", "elapsed", "theme", "accent")
+INT_FIELDS = ("gen_done", "gen_total", "pending_platforms")
+
+
+def _int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, number)
+
+
+def _strings(values):
+    return [str(v) for v in values] if isinstance(values, list) else []
+
+
+def normalize_state(raw):
+    """Normalize a v1 or v2 state event into the v2 shape the page renders.
+
+    v1 events (no "schema") still work: counts are derived from gen_done,
+    gen_total and failed, and flagged legacy so the page does not claim
+    per-phase detail it does not have.
+    """
+    if not isinstance(raw, dict):
+        raw = {}
+    state = {"scraping": raw.get("scraping") is True}
+    for key in STRING_FIELDS:
+        if key in raw and raw[key] is not None:
+            state[key] = str(raw[key])
+    for key in INT_FIELDS:
+        state[key] = _int(raw.get(key))
+    state["failed"] = _strings(raw.get("failed"))
+    state["logs"] = _strings(raw.get("logs"))
+    if raw.get("shutdown") is True:
+        state["shutdown"] = True
+    if raw.get("finished") is True:
+        state["finished"] = True
+
+    schema = _int(raw.get("schema")) or 1
+    state["schema"] = schema
+    counts = raw.get("counts")
+    if schema >= 2 and isinstance(counts, dict):
+        state["counts"] = {key: _int(counts.get(key)) for key in COUNT_KEYS}
+        state["legacy"] = False
+    else:
+        total, done, failed = state["gen_total"], state["gen_done"], len(state["failed"])
+        derived = {key: 0 for key in COUNT_KEYS}
+        derived.update(total=total, failed=failed, completed=max(0, done - failed),
+                       pending=max(0, total - done))
+        state["counts"] = derived
+        state["legacy"] = True
+
+    status = raw.get("status")
+    if status not in STATUSES:
+        status = "finished" if state.get("finished") else ("running" if state["scraping"] else "idle")
+    state["status"] = status
+    state["mode"] = raw.get("mode") if raw.get("mode") in ("classic", "consumer") else "classic"
+    recovery = raw.get("recovery")
+    if isinstance(recovery, dict) and recovery.get("action") in ("fresh", "resume", "restart", "reconcile"):
+        state["recovery"] = {"action": recovery["action"], "resumed": _int(recovery.get("resumed"))}
+    return state
+
+
 def read_state_file():
     """Read the scraping state from the temp JSON file."""
     try:
@@ -1044,10 +1135,10 @@ def read_state_file():
             with open(STATE_FILE, "r") as f:
                 content = f.read().strip()
                 if content:
-                    return json.loads(content)
+                    return normalize_state(json.loads(content))
     except (json.JSONDecodeError, IOError):
         pass
-    return {"scraping": False}
+    return normalize_state({"scraping": False})
 
 
 def main():

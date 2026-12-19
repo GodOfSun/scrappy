@@ -17,8 +17,22 @@ Scraping consists of two sequential phases:
 1. Fetching (Online): Downloads raw assets from the selected scraper module to your local cache. This depends on network speeds and how busy the scraper's servers are. ScreenScraper is usually the slowest because it is shared by thousands of users, meaning free accounts have limited speeds and get put in a waiting line (queue) when traffic is high.
 2. Generating (Local): Combines raw downloaded media using your active XML template to build the final artwork images. Runs entirely on your device and its speed scales up with the 'Concurrent Artwork Generation' thread count (1-8) in Settings.
 
-Concurrent Artwork Generation:
-Scrappy leverages multi-threaded generation to build artwork faster. Setting this to 4 means the app will spin up 4 parallel threads to generate 4 game artworks simultaneously. For quad-core handhelds, a setting of 4 is highly recommended. While Scrappy runs background scraping tasks at a low CPU priority to keep the app perfectly smooth at any thread count, setting it higher than your hardware core count can add context-switching overhead and slow down generation.
+Concurrent Artwork Generation (Classic mode only):
+Scrappy leverages multi-threaded generation to build artwork faster. Setting this to 4 means the app will spin up 4 parallel threads to generate 4 game artworks simultaneously. For quad-core handhelds, a setting of 4 is highly recommended. While Scrappy runs background scraping tasks at a low CPU priority to keep the app perfectly smooth at any thread count, setting it higher than your hardware core count can add context-switching overhead and slow down generation. This setting has no effect in Consumer mode.
+
+### Classic and Consumer Modes (Settings > Performance)
+- **Classic** (default): fetches every selected platform first, then generates. Existing installations stay on Classic with their current settings; nothing changes until you switch.
+- **Consumer (experimental, opt-in)**: one producer fetches ROM data while one consumer generates artwork, and finished artwork is published to the catalogue in batches. Use it only after it has been validated on your device; switching back to Classic at any time keeps your cache and catalogue untouched.
+- **ROMs per batch** (Consumer only, default 25, allowed 1-50): how many generated ROMs are copied to the catalogue at once. Smaller batches publish sooner; larger ones copy less often. An invalid value in config.ini is replaced by 25 before a run starts.
+- **Offer to resume interrupted jobs** (on by default): when a scrape was interrupted, "Start Scraping" asks whether to **Resume** (A, default: skips only ROMs whose published artwork is verified unchanged), **Start fresh** (X) or **Cancel** (B). If the ROMs or output settings changed since that job, resuming is not offered: you can **Re-plan from scratch** (A) or **Cancel** (B). Neither option deletes cache, catalogue or ROMs.
+
+### Progress Counters
+The scraping window and the Live Dashboard show the same counters, taken from Scrappy's own run state (not from the log):
+- **Cache-ready**: ROMs whose data is available locally, split into *downloaded* (fetched from the network this run) and *cached* (already in the cache, no download needed).
+- **Generated**: artwork built in the temporary output. **Consolidated**: artwork copied to the muOS catalogue and verified. A ROM can be generated but not yet consolidated.
+- **Done / Failed / Skipped / Cancelled**: one final outcome per ROM, so nothing is counted twice. *Done* means verified in the catalogue; *Resumed* ROMs were verified from a previous run and not regenerated.
+
+Pressing B while scraping stops safely: the window shows "Stopping safely..." until the engine has stopped and the checkpoint is saved. A stopped or cancelled run is reported as a partial run, never as complete, and can be resumed later.
 
 ### Scraping Modes
 - **Single Scrape**: Scrapes a single game at a time. Ideal for individual ROMs.
@@ -82,7 +96,7 @@ The peas.json file is located in static/.skyscraper/peas.json inside the app bun
 In Advanced Tools, you can customize region preference order (e.g., 'us, eu, jp, world'). Skyscraper uses this sequence to select regional artwork, titles, and box covers when a ROM exists across multiple regions.
 
 ### Live Dashboard
-While scraping is running, Scrappy hosts a real-time web dashboard. Open the displayed IP address in any browser on your Wi-Fi network to monitor live logs, active worker threads, and progress percentage.
+While scraping is running, Scrappy hosts a real-time web dashboard. Open the displayed IP address in any browser on your Wi-Fi network to monitor live logs, the per-phase counters (cache-ready, generated, consolidated), failures and progress percentage. The dashboard only receives progress data; settings and credentials are never sent to it.
 
 ### Template Resolution Filter
 Under Settings, 'Filter Templates by Resolution' automatically hides XML artwork templates that do not match your device's screen aspect ratio (e.g., 640x480 vs 720x720). Disable this option if you want to preview or use templates designed for other resolutions.
