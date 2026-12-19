@@ -46,7 +46,8 @@ function Ledger:summary()
         local outcome = entry.outcome or "pending"
         counts.total = counts.total + 1
         counts[outcome] = counts[outcome] + 1
-        if entry.outcome and outcome ~= "success" then
+        -- Resumed ROMs (verified output reused) are counted, not exceptions.
+        if entry.outcome and outcome ~= "success" and not entry.resumed then
             details[#details + 1] = source .. " [" .. outcome .. "]" .. (entry.reason and ": " .. entry.reason or "")
         end
     end

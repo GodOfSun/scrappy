@@ -247,11 +247,20 @@ local run_sequence = 0
 
 local ConsolidationBatch = require("lib.consolidation_batch")
 local consolidation_work = require("lib.consolidation_work")
+local Journal = require("lib.scrape_checkpoint")
+local Resume = require("lib.scrape_resume")
+-- Escolha para um job anterior incompatível ("restart" ou "cancel"). A tela de
+-- decisão pertence à change de UI; sem ela, recomeça (nada é pulado, cache e
+-- catálogo preservados).
+local checkpoint_choice = nil
 
 local function summary_text()
     local counts, details = state.ledger:summary()
     local text = string.format("Total: %d | Success: %d | Failed: %d | Skipped: %d | Pending: %d | Cancelled: %d",
         counts.total, counts.success, counts.failed, counts.skipped, counts.pending, counts.cancelled)
+    if state.resumed_count and state.resumed_count > 0 then
+        text = text .. string.format("\nResumed (verified, not regenerated): %d", state.resumed_count)
+    end
     -- "Success" é geração concluída; só "Consolidated" foi verificado no catálogo.
     if state.consolidation then
         local c = state.consolidation:counts()
@@ -331,8 +340,83 @@ local function release_consolidated_work()
     end
 end
 
+-- Checkpoint: grava transições verificadas (lote publicado, cache verificado);
+-- o progresso não verificado é agrupado por intervalo.
+local function checkpoint_flush(force)
+    if not state.checkpoint then return end
+    local ok, err = state.checkpoint:flush(force)
+    if not ok then log.write("Checkpoint write failed: " .. tostring(err)) end
+end
+
+local function checkpoint_phase(source, phase)
+    if state.checkpoint and source then state.checkpoint:phase(source, phase) end
+end
+
+-- finished = true só no fim normal; parada/cancelamento deixa o job retomável.
+local function close_checkpoint(finished)
+    if not state.checkpoint then return end
+    local ok, err = state.checkpoint:close(finished)
+    if not ok then log.write("Checkpoint write failed: " .. tostring(err)) end
+    state.checkpoint = nil
+end
+
+local function output_profile()
+    local _, catalogue_path = user_config:get_paths()
+    local _, output_path = skyscraper_config:get_paths()
+    return Resume.fingerprint({
+        template = templates[current_template] or "",
+        outputs = get_required_output_types_for_current_template(),
+        videos = artwork.is_videos_enabled() and artwork.get_video_target() or false,
+        manuals = artwork.is_manuals_enabled(),
+        catalogue = catalogue_path or "", output = output_path or ""})
+end
+
+local function open_checkpoint()
+    close_checkpoint(false)
+    state.resumed_count = 0
+    local dir = WORK_DIR .. "/data/checkpoints"
+    if not nativefs.getInfo(dir) then nativefs.createDirectory(dir) end
+    local journal = Journal.new(dir .. "/scrape-job")
+    local loaded, warning = journal:load()
+    local profile = output_profile()
+    local decision = Resume.decide(loaded, warning, profile,
+        {resume = user_config:read("main", "resumeJobs") ~= "0"})
+    if decision.reason then log.write("Checkpoint: " .. decision.reason) end
+    local choice = nil
+    if decision.action == "decision" then
+        choice = checkpoint_choice or "restart"
+        log.write("Checkpoint: previous job incompatible, choice: " .. choice)
+    end
+    local job, err = Resume.start(journal, decision, profile, choice)
+    if not job then
+        log.write("Checkpoint unavailable for this run: " .. tostring(err))
+        return nil, err
+    end
+    log.write(string.format("Checkpoint job %s (%s)", job.data.job_id, job.action))
+    return job
+end
+
+local function rom_attributes(source_path)
+    local info = nativefs.getInfo(source_path)
+    if not info or info.type ~= "file" or not info.size or not info.modtime then return nil end
+    return {size = info.size, modtime = info.modtime}
+end
+
 local function new_consolidation(target)
-    return ConsolidationBatch.new(target, function(item) return publish_generated(item) end)
+    return ConsolidationBatch.new(target, function(item)
+        local result = publish_generated(item)
+        local job = state.checkpoint
+        if job then
+            if result and result.status == "consolidated" then
+                if not job:consolidated(item.source_path, result.outputs) then
+                    log.write("Checkpoint: consolidated output not readable back: " .. item.source_path)
+                end
+            else
+                job:phase(item.source_path, "failed")
+            end
+        end
+        return result
+    end)
 end
 
 -- Descarrega lotes parciais de plataformas sem trabalho restante.
@@ -348,10 +432,12 @@ local function flush_idle_platforms()
             if not busy then consolidation:flush(platform) end
         end
     end
+    checkpoint_flush()
 end
 
 local function flush_consolidation()
     if state.consolidation then state.consolidation:flush() end
+    checkpoint_flush()
     release_consolidated_work()
 end
 
@@ -573,6 +659,9 @@ local function scrape_platforms()
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
     state.ledger = Ledger.new(state.run_id)
+    -- Journal persistente: retoma um job compatível interrompido, revalidando
+    -- fonte, perfil e arte publicada antes de pular qualquer ROM.
+    state.checkpoint = open_checkpoint()
     -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
     -- padrão 25) publicados com verificação; o resto sai no flush final.
     do
@@ -726,6 +815,28 @@ local function scrape_platforms()
                 goto continue_rom
             end
 
+            -- Retomada: só pula com evidência atual (fonte, perfil e arte
+            -- publicada conferem); arte ausente/alterada volta a ser gerada.
+            if state.checkpoint then
+                local verdict = state.checkpoint:plan(source_path, dest, cache_key_for(dest),
+                    rom_attributes(source_path))
+                if verdict == "skip" then
+                    local entry = {
+                        title = game_title, game_file = rom, filename = rom,
+                        source_path = source_path, platform_path = platform_path,
+                        input_folder = src, platform = dest, skipped = true, resumed = true,
+                        outcome = "skipped", reason = "Resumed: verified catalogue output unchanged"
+                    }
+                    game_file_map[source_path] = entry
+                    state.ledger:add(entry)
+                    if state.pipeline then state.pipeline:add(entry, cache_key_for(dest), true) end
+                    state.resumed_count = state.resumed_count + 1
+                    goto continue_rom
+                elseif verdict ~= "pending" then
+                    log.write(string.format("Checkpoint: %s needs %s", source_path, verdict))
+                end
+            end
+
             -- Check if game requires online fetch
             local pea_key = utils.normalize_platform(dest)
             local platform_cache = artwork.cached_source_ids[pea_key]
@@ -840,7 +951,9 @@ local function scrape_platforms()
         else
             show_info_window("No platforms to scrape", "Please select platforms for scraping in settings.")
         end
+        close_checkpoint(true)
     end
+    checkpoint_flush(true)
     log.write(string.format("Generated %d Skyscraper tasks", state.total))
 end
 
@@ -1010,6 +1123,7 @@ local function halt_scraping(reason)
     -- ROMs cuja geração já terminou (processo encerrado) continuam válidas:
     -- publica o que estava no lote; tarefas interrompidas nunca entraram nele.
     flush_consolidation()
+    close_checkpoint(false)
 
     -- Restart threads to ensure clean state. Caches held by interrupted
     -- children are released only if their termination is confirmed.
@@ -1071,6 +1185,7 @@ function start_generation_phase()
         if include_file then
             state.include_files[include_file] = true
             state.ledger:register(entry, "generate", include_file)
+            checkpoint_phase(entry.source_path, "generating")
             channels.SKYSCRAPER_GAME_QUEUE:push({
                 game = entry.filename, filename = entry.filename,
                 source_path = entry.source_path, platform = entry.platform,
@@ -1101,6 +1216,7 @@ function start_generation_phase()
             end
         end
 
+        close_checkpoint(true)
         show_info_window("Finished scraping", summary_text())
         log_run_summary()
     end
@@ -1128,6 +1244,7 @@ end
 local function finish_pipeline()
     -- Lote final parcial: publica o restante antes do resumo.
     flush_consolidation()
+    close_checkpoint(true)
     state.scraping = false
     if dashboard_server_running then write_dashboard_state({finished = true}) end
     scraping_window.visible = false
@@ -1167,10 +1284,12 @@ local function pump_pipeline()
         state.pipeline_fetch_id = include_file
         state.pending_platforms = 1
         state.ledger:register(entry, phase, include_file .. ":1")
+        checkpoint_phase(entry.source_path, "fetching")
         skyscraper.fetch_artwork(entry.platform_path, entry.input_folder, entry.platform, nil,
             include_file, entry.refresh, {entry.filename}, state.run_id)
     else
         state.ledger:register(entry, phase, include_file)
+        checkpoint_phase(entry.source_path, "generating")
         channels.SKYSCRAPER_GAME_QUEUE:push({game = entry.filename, filename = entry.filename,
             source_path = entry.source_path, platform = entry.platform, input_folder = entry.input_folder,
             platform_path = entry.platform_path, include_file = include_file, task_id = include_file,
@@ -1194,6 +1313,14 @@ local function update_state(t)
         if not entry then
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
+        end
+        if state.checkpoint then
+            if t.phase == "fetch" and t.outcome == "success" and state.pipeline then
+                -- accept_terminal já rebaixou um fetch sem cache persistido verificado.
+                state.checkpoint:cache_ready(entry.source_path)
+            elseif t.outcome ~= "success" then
+                state.checkpoint:phase(entry.source_path, t.outcome == "failed" and "failed" or "pending")
+            end
         end
         -- Uma falha pode encerrar o trabalho de uma plataforma com lote parcial.
         flush_idle_platforms()
@@ -1409,6 +1536,7 @@ local function update_state(t)
             if state.scraping and state.tasks == 0 and not state.pipeline then
                 -- Lote final parcial: publica o restante antes do resumo.
                 flush_consolidation()
+                close_checkpoint(true)
                 local grand_total = state.total
                 log.write(string.format("Finished scraping %d games. %d failed or skipped", grand_total,
                     #state.failed_tasks))
@@ -2090,6 +2218,7 @@ function main:update(dt)
         processed_count = processed_count + 1
     end
     pump_pipeline()
+    if state.scraping then checkpoint_flush() end
     -- If a preview was scheduled and the user paused, generate it now
     if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at
         and not (state.pipeline and state.scraping) then

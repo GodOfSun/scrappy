@@ -126,3 +126,17 @@ Nenhuma limpeza foi executada.
 | `<gameListFolder>/.scrappy-work/` | Diretórios de trabalho do app; ROMs não consolidadas ficam aqui após a interrupção | `data/output/.scrappy-work/run-1/` com 5 diretórios de tarefa; a versão restaurada (`e0ced57`) não limpa esta pasta: remover na limpeza |
 | Instalação real `.scrappy/{lib,helpers,scenes,config.ini}` | Substituída temporariamente pela versão desta change | Restaurada no passo 6 (hashes de `e0ced57` conferidos) |
 | Cache real do Skyscraper (PSP) | Pode receber dados novos se alguma ROM PSP ainda não estiver no cache | Mudança normal de uso, não é temporário |
+
+## Checkpoints persistentes — tarefa 3.1 (concluída e restaurada, 19/12/2026)
+
+Roteiro e resultado em `tests/persistent_checkpoints_trace.md`. Passos 1 a 6
+e 7 executados; instalação restaurada (`config.ini: OK`). Nenhuma limpeza foi executada.
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-checkpoint-install.tar` | Pacote `lib`, `helpers`, `scenes` da árvore de trabalho | Envio confirmado |
+| `/mnt/sdcard/scrappy-checkpoint-backup/install.tar` e `config.md5` | Backup da instalação antes do teste | Criado (`INSTALADO`); remover só depois da restauração conferida |
+| `/mnt/sdcard/scrappy-checkpoint-catalogue/` | Catálogo isolado (`cataloguePath`) | 16 jogos (16 box, 16 grid, textos); preservar como evidência até a limpeza |
+| `.scrappy/data/checkpoints/scrape-job.{0,1}` (+ `.tmp`, `.previous`, `.corrupt-*`) | Journal do job; sem credenciais | Criado: slots 0 e 1 (geração 19 concluída); a versão restaurada não o lê; remover na limpeza |
+| `<gameListFolder>/.scrappy-work/` | Diretórios de trabalho | `data/output/.scrappy-work/run-1/` existe; a versão restaurada não limpa: remover na limpeza |
+| Instalação real `.scrappy/{lib,helpers,scenes,config.ini}` | Substituída temporariamente | Restaurada no passo 7 (`RESTAURADO`) |
