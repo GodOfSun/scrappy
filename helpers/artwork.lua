@@ -3,6 +3,7 @@ local metadata = require("lib.metadata")
 local config = require("helpers.config")
 local utils = require("helpers.utils")
 local muos = require("helpers.muos")
+local publish = require("lib.catalogue_publish")
 local pprint = require("lib.pprint")
 
 local artwork = {
@@ -228,71 +229,6 @@ function artwork.get_output_types(xml_path)
     return result
 end
 
-function artwork.copy_artwork_type(platform, game, media_path, copy_path, output_type)
-    --[[
-    platform -> nes | gb | gba | ...
-    game -> "Super Mario World"
-    media_path -> "data/output/{platform}/media"
-    copy_path -> "/mnt/mmc/MUOS/info/catalogue/Platform Title/{type}"
-    output_type -> box | preview | splash
-  --]]
-
-    -- Find scraped artwork in output folder
-    local sanitized_game = game:gsub(":", "_")
-    local scraped_art_path = string.format("%s/%s/%s.png", media_path, artwork.output_map[output_type], game)
-    if not nativefs.getInfo(scraped_art_path) and sanitized_game ~= game then
-        local alt_path = string.format("%s/%s/%s.png", media_path, artwork.output_map[output_type], sanitized_game)
-        if nativefs.getInfo(alt_path) then
-            scraped_art_path = alt_path
-        end
-    end
-
-    -- Wait for file write to complete
-    local max_retries = 2
-    local retry_delay = 0.05 -- 50ms
-    local scraped_art = nil
-
-    for i = 1, max_retries do
-        scraped_art = nativefs.newFileData(scraped_art_path)
-        if scraped_art then
-            break
-        end
-        if i < max_retries then
-            love.timer.sleep(retry_delay)
-        end
-    end
-
-    if not scraped_art then
-        log.write(string.format("Scraped artwork not found for output '%s' at path: %s",
-            artwork.output_map[output_type], scraped_art_path))
-        return
-    end
-
-    -- Ensure destination directory exists
-    local dest_dir = string.format("%s/%s", copy_path, output_type)
-    if not nativefs.getInfo(dest_dir) then
-        nativefs.createDirectory(dest_dir)
-    end
-    -- Copy to catalogue
-    local dest_file = string.format("%s/%s/%s.png", copy_path, output_type, game)
-    -- Ensure parent subdirectories exist for games in subfolders
-    local parent_dir = dest_file:match("(.+)/[^/]+$")
-    if parent_dir and not nativefs.getInfo(parent_dir) then
-        nativefs.createDirectory(parent_dir)
-    end
-    local success, err = nativefs.write(dest_file, scraped_art)
-    if err then
-        log.write(string.format("Failed to write artwork to %s: %s", dest_file, err))
-    else
-        log.write(string.format("Successfully copied %s artwork to %s", output_type, dest_file))
-        -- Verify file was written
-        local verify = nativefs.getInfo(dest_file)
-        if not verify then
-            log.write(string.format("Warning: File write reported success but file not found: %s", dest_file))
-        end
-    end
-end
-
 function artwork.is_videos_enabled()
     local videos_cfg = skyscraper_config:read("main", "videos") or "false"
     return utils.strip_quotes(videos_cfg) == "true"
@@ -384,83 +320,54 @@ local function find_cached_resource_file(cache_folder, pea_key, res_type, cache_
     return nil
 end
 
-local function copy_cached_media_to_catalogue(platform, game, copy_path, res_type, target_folder, dest_ext, source_exts, label_name)
+-- Localiza a mídia bruta no cache (vídeo/manual). Nil = ausente na fonte.
+local function find_cached_media(platform, game, res_type, source_exts, label_name)
     local cache_folder = skyscraper_config:read("main", "cacheFolder")
-    if not cache_folder or cache_folder == "\"\"" then return false end
+    if not cache_folder or cache_folder == "\"\"" then return nil end
     cache_folder = utils.strip_quotes(cache_folder)
 
     local pea_key = normalize_platform(platform)
     local cache_dir = string.format("%s/%s/%s", cache_folder, pea_key, res_type)
-    if not nativefs.getInfo(cache_dir) then return false end
+    if not nativefs.getInfo(cache_dir) then return nil end
 
     local cache_id = find_cache_id(cache_folder, pea_key, game)
     if not cache_id then
         log.write(string.format("%s cache ID not found in quickid.xml for game: %s", label_name, game))
-        return false
+        return nil
     end
 
     local found_path = find_cached_resource_file(cache_folder, pea_key, res_type, cache_id, source_exts)
     if not found_path then
         log.write(string.format("%s cache file not found for cache ID: %s", label_name, cache_id))
-        return false
     end
+    return found_path
+end
 
-    local dest_dir = string.format("%s/%s", copy_path, target_folder)
-    if not nativefs.getInfo(dest_dir) then
-        nativefs.createDirectory(dest_dir)
+local function publish_logged(label, src, dest)
+    local result = publish.publish_file(src, dest)
+    if result.ok then
+        log.write(string.format("Successfully copied %s to %s", label, dest))
+    elseif result.reason ~= "missing" then
+        log.write(string.format("Failed to publish %s to %s: %s", label, dest, tostring(result.reason)))
     end
-
-    local dest_file = string.format("%s/%s/%s.%s", copy_path, target_folder, game, dest_ext)
-    local parent_dir = dest_file:match("(.+)/[^/]+$")
-    if parent_dir and not nativefs.getInfo(parent_dir) then
-        nativefs.createDirectory(parent_dir)
-    end
-
-    local media_bytes = nativefs.read(found_path)
-    if not media_bytes then
-        log.write(string.format("Failed to read %s file from cache: %s", label_name:lower(), found_path))
-        return false
-    end
-
-    local _, err = nativefs.write(dest_file, media_bytes)
-    if err then
-        log.write(string.format("Failed to write %s to %s: %s", label_name:lower(), dest_file, err))
-        return false
-    end
-
-    log.write(string.format("Successfully copied %s from cache to %s", label_name:lower(), dest_file))
-    return true
+    return result.ok, result
 end
 
 function artwork.copy_video_from_cache(platform, game, copy_path)
-    return copy_cached_media_to_catalogue(
-        platform,
-        game,
-        copy_path,
-        "videos",
-        artwork.get_video_target(),
-        "mp4",
-        {"mp4", "avi", "mkv", "webm"},
-        "Video"
-    )
+    local target = artwork.get_video_target()
+    local src = find_cached_media(platform, game, "videos", {"mp4", "avi", "mkv", "webm"}, "Video")
+    return publish_logged("video", src, string.format("%s/%s/%s.mp4", copy_path, target, game))
 end
 
 function artwork.copy_manual_from_cache(platform, game, copy_path)
-    return copy_cached_media_to_catalogue(
-        platform,
-        game,
-        copy_path,
-        "manuals",
-        "manual",
-        "pdf",
-        {"pdf"},
-        "Manual"
-    )
+    local src = find_cached_media(platform, game, "manuals", {"pdf"}, "Manual")
+    return publish_logged("manual", src, string.format("%s/manual/%s.pdf", copy_path, game))
 end
 
-function artwork.copy_grid_from_cache(platform, game, copy_path)
+-- Monta os bytes da imagem de grid a partir do cache. Nil = indisponível.
+function artwork.build_grid_bytes(platform, game)
     local cache_folder = skyscraper_config:read("main", "cacheFolder")
-    if not cache_folder or cache_folder == "\"\"" then return end
+    if not cache_folder or cache_folder == "\"\"" then return nil end
     cache_folder = utils.strip_quotes(cache_folder)
 
     local pea_key = normalize_platform(platform)
@@ -469,7 +376,7 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
     -- Parse quickid.xml to map game title to cache ID
     local quickid_path = string.format("%s/%s/quickid.xml", cache_folder, pea_key)
     local quickid = nativefs.read(quickid_path)
-    if not quickid then return end
+    if not quickid then return nil end
 
     local cache_id = nil
     for _, line in ipairs(utils.split(quickid, "\n")) do
@@ -494,7 +401,7 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
         end
     end
 
-    if not cache_id then return end
+    if not cache_id then return nil end
 
     -- Dynamically determine max grid size according to MUOS official dimension specs
     local screen_w = love.graphics.getWidth()
@@ -516,12 +423,6 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
         end
     end
 
-    local dest_file = string.format("%s/grid/%s.png", copy_path, game)
-    local parent_dir = dest_file:match("(.+)/[^/]+$")
-    if parent_dir and not nativefs.getInfo(parent_dir) then
-        nativefs.createDirectory(parent_dir)
-    end
-
     if grid_source == "screen_wheel" then
         -- Composite Screenshot + Wheel with rounded corners
         local screen_path = find_cached_resource_file(cache_folder, pea_key, "screenshots", cache_id)
@@ -529,7 +430,7 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
         local cover_path = find_cached_resource_file(cache_folder, pea_key, "covers", cache_id)
 
         local bg_path = screen_path or cover_path
-        if not bg_path then return end
+        if not bg_path then return nil end
 
         local corner_radius = math.floor(max_size * 0.12)
         local success, result_or_err = pcall(function()
@@ -600,13 +501,10 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
         end)
 
         if success and result_or_err then
-            local encoded = result_or_err:encode("png")
-            nativefs.write(dest_file, encoded:getString())
-            log.write(string.format("[Grid] Successfully composited screenshot+wheel to %s (size: %dx%d)", dest_file, result_or_err:getWidth(), result_or_err:getHeight()))
-        else
-            log.write(string.format("[Grid] Failed compositing screenshot+wheel: %s", tostring(result_or_err)))
+            return result_or_err:encode("png"):getString()
         end
-        return
+        log.write(string.format("[Grid] Failed compositing screenshot+wheel: %s", tostring(result_or_err)))
+        return nil
     end
 
     -- Standard Cover or Wheel source
@@ -616,7 +514,7 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
         found_path = find_cached_resource_file(cache_folder, pea_key, "covers", cache_id)
     end
 
-    if not found_path then return end
+    if not found_path then return nil end
 
     local file_data = nativefs.newFileData(found_path)
     local success, result_or_err = nil, nil
@@ -652,26 +550,25 @@ function artwork.copy_grid_from_cache(platform, game, copy_path)
     end
 
     if success and result_or_err then
-        local encoded = result_or_err:encode("png")
-        nativefs.write(dest_file, encoded:getString())
-        log.write(string.format("[Grid] Successfully scaled and exported grid cover to %s (size: %dx%d)", dest_file, result_or_err:getWidth(), result_or_err:getHeight()))
-    else
-        nativefs.write(dest_file, nativefs.read(found_path))
+        return result_or_err:encode("png"):getString()
     end
+    -- Sem decodificação: publica o original apenas se já for PNG (o destino é .png).
+    local raw = nativefs.read(found_path)
+    if raw and publish.verify_bytes(raw, "grid.png") then return raw end
+    return nil
 end
 
-function artwork.copy_to_catalogue(platform, game)
-    if not platform or not game or game == "" then
-        return
+function artwork.copy_grid_from_cache(platform, game, copy_path)
+    local data = artwork.build_grid_bytes(platform, game)
+    local dest = string.format("%s/grid/%s.png", copy_path, game)
+    local result = publish.publish_bytes(data, dest)
+    if not result.ok and result.reason ~= "missing" then
+        log.write(string.format("[Grid] Failed to publish %s: %s", dest, tostring(result.reason)))
     end
-    log.write(string.format("Copying artwork for %s: %s", platform, game))
-    local _, output_path = skyscraper_config:get_paths()
-    local _, catalogue_path = user_config:get_paths()
-    if output_path == nil or catalogue_path == nil then
-        log.write("Missing paths from config")
-        return
-    end
-    output_path = utils.strip_quotes(output_path)
+    return result.ok, result
+end
+
+local function resolve_catalogue_dir(platform)
     local platform_str = muos.platforms[platform]
     -- Fallback: try lowercase lookup if the direct lookup fails
     if not platform_str then
@@ -682,83 +579,165 @@ function artwork.copy_to_catalogue(platform, game)
             end
         end
     end
+    return platform_str
+end
 
-    if not platform_str then
-        log.write(string.format("Catalogue destination folder not found for platform: %s", platform))
-        return
-    end
-
-    local pea_key = normalize_platform(platform)
-    local media_path = string.format("%s/%s/media", output_path, pea_key)
-    local copy_path = string.format("%s/%s", catalogue_path, platform_str)
-
-    -- Create platform directory and common subfolders if missing
-    if not nativefs.getInfo(copy_path) then
-        nativefs.createDirectory(copy_path)
-    end
-    local videos_enabled = artwork.is_videos_enabled()
-    local manuals_enabled = artwork.is_manuals_enabled()
-
-    local ensure_dirs = {"box", "preview", "splash", "text", "grid"}
-    if manuals_enabled then
-        table.insert(ensure_dirs, "manual")
-    end
-    for _, d in ipairs(ensure_dirs) do
-        local p = string.format("%s/%s", copy_path, d)
-        if not nativefs.getInfo(p) then
-            nativefs.createDirectory(p)
-        end
-    end
-
-    -- Copy box/cover artwork
-    artwork.copy_artwork_type(platform, game, media_path, copy_path, output_types.BOX)
-    -- Copy preview artwork
-    artwork.copy_artwork_type(platform, game, media_path, copy_path, output_types.PREVIEW)
-    -- Copy splash artwork
-    artwork.copy_artwork_type(platform, game, media_path, copy_path, output_types.SPLASH)
-
-    -- Extract Grid image from Raw Cache Covers
-    artwork.copy_grid_from_cache(platform, game, copy_path)
-
-    -- Copy manual if enabled
-    if manuals_enabled then
-        artwork.copy_manual_from_cache(platform, game, copy_path)
-    end
-
-    -- Copy video preview if enabled
-    if videos_enabled then
-        artwork.copy_video_from_cache(platform, game, copy_path)
-    end
-
-    -----------------------------
-    -- Read Pegasus-formatted metadata
-    -----------------------------
-    local file = nativefs.read(string.format("%s/%s/metadata.pegasus.txt", output_path, platform))
-    if file then
-        local games = metadata.parse(file)
-        if games then
-            for _, entry in ipairs(games) do
+-- Lê a descrição deste jogo no metadata.pegasus.txt indicado (lido só depois
+-- que o processo do motor terminou). Nil = ausente.
+local function read_description(metadata_files, game)
+    for _, path in ipairs(metadata_files) do
+        local file = nativefs.read(path)
+        if file then
+            local games = metadata.parse(file)
+            for _, entry in ipairs(games or {}) do
                 if entry.filename == game then
-                    print(string.format("Writing desc for %s", game))
-                    local desc_file = string.format("%s/text/%s.txt", copy_path, game)
-                    -- Ensure parent subdirectories exist for games in subfolders
-                    local parent_dir = desc_file:match("(.+)/[^/]+$")
-                    if parent_dir and not nativefs.getInfo(parent_dir) then
-                        nativefs.createDirectory(parent_dir)
-                    end
-                    local _, err = nativefs.write(desc_file,
-                        string.format("%s\nGenre: %s", entry.description, entry.genre))
-                    if err then
-                        log.write(err)
-                    end
-                    break
+                    return string.format("%s\nGenre: %s", entry.description, entry.genre)
                 end
             end
         end
-    else
-        log.write("Failed to load metadata.pegasus.txt for " .. platform)
     end
+    return nil
 end
+
+local function generated_image(media_path, output_type, game)
+    local folder = artwork.output_map[output_type]
+    local path = string.format("%s/%s/%s.png", media_path, folder, game)
+    if nativefs.getInfo(path) then return path end
+    local sanitized_game = game:gsub(":", "_")
+    if sanitized_game ~= game then
+        local alt_path = string.format("%s/%s/%s.png", media_path, folder, sanitized_game)
+        if nativefs.getInfo(alt_path) then return alt_path end
+    end
+    return path
+end
+
+
+function artwork.copy_artwork_type(platform, game, media_path, copy_path, output_type)
+    --[[
+    platform -> nes | gb | gba | ...
+    game -> "Super Mario World"
+    media_path -> "data/output/{platform}/media"
+    copy_path -> "/mnt/mmc/MUOS/info/catalogue/Platform Title/{type}"
+    output_type -> box | preview | splash
+    Retorna ok, resultado ({ok, reason, path}); o destino anterior só é
+    trocado por uma cópia completa e verificada.
+  --]]
+    local src = generated_image(media_path, output_type, game)
+    local dest = string.format("%s/%s/%s.png", copy_path, output_type, game)
+    local result = publish.publish_file(src, dest)
+    if result.ok then
+        log.write(string.format("Successfully copied %s artwork to %s", output_type, dest))
+    elseif result.reason == "missing" then
+        log.write(string.format("Scraped artwork not found for output '%s' at path: %s",
+            artwork.output_map[output_type], src))
+    else
+        log.write(string.format("Failed to write artwork to %s: %s", dest, tostring(result.reason)))
+    end
+    return result.ok, result
+end
+-- Lista as saídas de uma ROM com a política obrigatória/opcional.
+-- opts: media_path, metadata_files, template_outputs (box/preview/splash).
+function artwork.consolidation_outputs(platform, game, copy_path, opts)
+    local videos_enabled = artwork.is_videos_enabled()
+    local manuals_enabled = artwork.is_manuals_enabled()
+    local policy = publish.policy(opts.template_outputs, {videos = videos_enabled, manuals = manuals_enabled})
+    local outputs = {}
+    for _, kind in ipairs(policy.required) do
+        outputs[#outputs + 1] = {kind = kind, required = true,
+            src = generated_image(opts.media_path, kind, game),
+            dest = string.format("%s/%s/%s.png", copy_path, kind, game)}
+    end
+    -- Caminho legado (sem template conhecida): as demais imagens presentes
+    -- também são publicadas, como antes, mas sem decidir o resultado.
+    if opts.legacy_images then
+        for _, kind in ipairs(publish.REQUIRED_TYPES) do
+            if not opts.template_outputs[kind] then
+                local src = generated_image(opts.media_path, kind, game)
+                if nativefs.getInfo(src) then
+                    outputs[#outputs + 1] = {kind = kind, required = false, src = src,
+                        dest = string.format("%s/%s/%s.png", copy_path, kind, game)}
+                end
+            end
+        end
+    end
+    for _, kind in ipairs(policy.optional) do
+        local out = {kind = kind, required = false}
+        if kind == "text" then
+            out.dest = string.format("%s/text/%s.txt", copy_path, game)
+            out.data = read_description(opts.metadata_files or {}, game)
+        elseif kind == "grid" then
+            out.dest = string.format("%s/grid/%s.png", copy_path, game)
+            out.data = artwork.build_grid_bytes(platform, game)
+        elseif kind == "manual" then
+            out.dest = string.format("%s/manual/%s.pdf", copy_path, game)
+            out.src = find_cached_media(platform, game, "manuals", {"pdf"}, "Manual")
+        elseif kind == "video" then
+            out.dest = string.format("%s/%s/%s.mp4", copy_path, artwork.get_video_target(), game)
+            out.src = find_cached_media(platform, game, "videos", {"mp4", "avi", "mkv", "webm"}, "Video")
+        end
+        if not out.data and not out.src then out.absent = true end
+        outputs[#outputs + 1] = out
+    end
+    return outputs
+end
+
+-- Publica e verifica todas as saídas de uma ROM. Retorna o resultado por ROM:
+-- {status = "consolidated" | "failed", reason, optional_missing, outputs}.
+-- opts (opcional): media_path / metadata_files do diretório de trabalho isolado
+-- da tarefa e template_outputs; sem opts usa a saída compartilhada da plataforma.
+function artwork.copy_to_catalogue(platform, game, opts)
+    if not platform or not game or game == "" then
+        return {status = "failed", reason = "missing identity"}
+    end
+    opts = opts or {}
+    log.write(string.format("Copying artwork for %s: %s", platform, game))
+    local _, output_path = skyscraper_config:get_paths()
+    local _, catalogue_path = user_config:get_paths()
+    if output_path == nil or catalogue_path == nil then
+        log.write("Missing paths from config")
+        return {status = "failed", reason = "missing paths from config"}
+    end
+    output_path = utils.strip_quotes(output_path)
+    local platform_str = resolve_catalogue_dir(platform)
+    if not platform_str then
+        log.write(string.format("Catalogue destination folder not found for platform: %s", platform))
+        return {status = "failed", reason = "catalogue folder not found for " .. platform}
+    end
+
+    local pea_key = normalize_platform(platform)
+    local copy_path = string.format("%s/%s", catalogue_path, platform_str)
+    -- Mantém a estrutura de pastas do catálogo que o muOS espera.
+    for _, d in ipairs({"box", "preview", "splash", "text", "grid"}) do
+        local p = string.format("%s/%s", copy_path, d)
+        if not nativefs.getInfo(p) then nativefs.createDirectory(p) end
+    end
+    local resolved = {
+        media_path = opts.media_path or string.format("%s/%s/media", output_path, pea_key),
+        metadata_files = opts.metadata_files or {
+            string.format("%s/%s/metadata.pegasus.txt", output_path, platform),
+            string.format("%s/%s/metadata.pegasus.txt", output_path, pea_key)
+        },
+        template_outputs = opts.template_outputs
+            or artwork.get_output_types(artwork.get_artwork_path() or ""),
+        legacy_images = opts.template_outputs == nil
+    }
+    if not (resolved.template_outputs.box or resolved.template_outputs.preview or resolved.template_outputs.splash) then
+        resolved.template_outputs = {box = true}
+    end
+
+    local result = publish.publish_rom(artwork.consolidation_outputs(platform, game, copy_path, resolved))
+    for kind, r in pairs(result.outputs) do
+        if r.ok then log.write(string.format("Successfully copied %s artwork to %s", kind, r.path)) end
+    end
+    if result.status == "consolidated" then
+        log.write(string.format("Consolidated %s: %s%s", platform, game,
+            #result.optional_missing > 0 and (" (optional missing: " .. table.concat(result.optional_missing, ", ") .. ")") or ""))
+    else
+        log.write(string.format("NOT consolidated %s: %s (%s)", platform, game, tostring(result.reason)))
+    end
+    return result
+end
+
 
 function artwork.process_cached_by_platform(platform, cache_folder)
     local quick_id_entries, exact_entries = {}, {}

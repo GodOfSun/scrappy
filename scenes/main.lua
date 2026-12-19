@@ -245,11 +245,21 @@ local CacheLock = require("lib.cache_lock")
 local cache_locks = CacheLock.new()
 local run_sequence = 0
 
+local ConsolidationBatch = require("lib.consolidation_batch")
+local consolidation_work = require("lib.consolidation_work")
+
 local function summary_text()
     local counts, details = state.ledger:summary()
-    return string.format("Total: %d | Success: %d | Failed: %d | Skipped: %d | Pending: %d | Cancelled: %d",
+    local text = string.format("Total: %d | Success: %d | Failed: %d | Skipped: %d | Pending: %d | Cancelled: %d",
         counts.total, counts.success, counts.failed, counts.skipped, counts.pending, counts.cancelled)
-        .. (#details > 0 and "\n" .. table.concat(details, "\n") or "")
+    -- "Success" é geração concluída; só "Consolidated" foi verificado no catálogo.
+    if state.consolidation then
+        local c = state.consolidation:counts()
+        text = text .. string.format("\nConsolidated: %d | Not consolidated: %d | Optional missing: %d",
+            c.consolidated, c.failed, c.optional_missing)
+        for _, row in ipairs(state.consolidation:failures()) do details[#details + 1] = row end
+    end
+    return text .. (#details > 0 and "\n" .. table.concat(details, "\n") or "")
 end
 
 local function log_run_summary()
@@ -257,6 +267,7 @@ local function log_run_summary()
     log.write(summary_text())
     for _, row in ipairs(state.ledger:report()) do log.write(row) end
 end
+
 
 -- Display popup window
 local function show_info_window(title, content)
@@ -294,6 +305,54 @@ local function get_required_output_types_for_current_template()
         }
     end
     return output_types
+end
+
+-- Publica no catálogo uma ROM gerada, lendo apenas o diretório de trabalho
+-- da própria tarefa (já encerrada).
+local function publish_generated(item)
+    local opts = nil
+    if item.work_dir then
+        opts = {media_path = consolidation_work.media_path(item.work_dir),
+            metadata_files = consolidation_work.metadata_files(item.work_dir, item.platform,
+                utils.normalize_platform(item.platform)),
+            template_outputs = get_required_output_types_for_current_template()}
+    end
+    return artwork.copy_to_catalogue(item.platform, item.title, opts)
+end
+
+-- No fim da execução libera os diretórios das ROMs consolidadas; os das que
+-- falharam ficam para nova tentativa (a próxima execução recomeça limpa).
+local function release_consolidated_work()
+    if not state.consolidation or not state.work_root then return end
+    for _, result in pairs(state.consolidation.results) do
+        if result.status == "consolidated" and result.item and result.item.work_dir then
+            consolidation_work.remove(state.work_root, result.item.work_dir)
+        end
+    end
+end
+
+local function new_consolidation(target)
+    return ConsolidationBatch.new(target, function(item) return publish_generated(item) end)
+end
+
+-- Descarrega lotes parciais de plataformas sem trabalho restante.
+local function flush_idle_platforms()
+    local consolidation = state.consolidation
+    if not consolidation or not state.ledger then return end
+    for _, platform in ipairs(consolidation.order) do
+        if consolidation:pending_count(platform) > 0 then
+            local busy = false
+            for _, entry in pairs(state.ledger.entries) do
+                if entry.platform == platform and not entry.outcome then busy = true; break end
+            end
+            if not busy then consolidation:flush(platform) end
+        end
+    end
+end
+
+local function flush_consolidation()
+    if state.consolidation then state.consolidation:flush() end
+    release_consolidated_work()
 end
 
 local function resolve_preview_output(preferred_type)
@@ -514,6 +573,22 @@ local function scrape_platforms()
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
     state.ledger = Ledger.new(state.run_id)
+    -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
+    -- padrão 25) publicados com verificação; o resto sai no flush final.
+    do
+        local target = tonumber(user_config:read("main", "pipelineBatchTarget"))
+        if not (target and target >= 1 and target < math.huge and target == math.floor(target)) then target = 25 end
+        state.consolidation = new_consolidation(target)
+        state.work_dirs = {}
+        local _, output_path = skyscraper_config:get_paths()
+        output_path = output_path and utils.strip_quotes(output_path) or ""
+        state.work_root = output_path ~= "" and consolidation_work.root(output_path) or nil
+        -- Sobras de execuções anteriores não estão consolidadas: a nova execução
+        -- as gera de novo, então o diretório de trabalho começa limpo.
+        if state.work_root then
+            os.execute("rm -rf '" .. state.work_root:gsub("'", "'\\''") .. "'")
+        end
+    end
     state.cache_keys = {}
     state.pipeline = nil
     state.pipeline_fetch_id = nil
@@ -932,6 +1007,9 @@ local function halt_scraping(reason)
 
     log.write("Halting scraping...")
     if state.pipeline then state.pipeline:cancel(reason and "pending" or "cancelled") end
+    -- ROMs cuja geração já terminou (processo encerrado) continuam válidas:
+    -- publica o que estava no lote; tarefas interrompidas nunca entraram nele.
+    flush_consolidation()
 
     -- Restart threads to ensure clean state. Caches held by interrupted
     -- children are released only if their termination is confirmed.
@@ -1048,6 +1126,8 @@ local function verify_pipeline_cache(entry)
 end
 
 local function finish_pipeline()
+    -- Lote final parcial: publica o restante antes do resumo.
+    flush_consolidation()
     state.scraping = false
     if dashboard_server_running then write_dashboard_state({finished = true}) end
     scraping_window.visible = false
@@ -1115,6 +1195,8 @@ local function update_state(t)
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
         end
+        -- Uma falha pode encerrar o trabalho de uma plataforma com lote parcial.
+        flush_idle_platforms()
         if t.phase == "fetch" then
             if t.outcome ~= "success" then
                 state.tasks = state.tasks - 1
@@ -1280,13 +1362,22 @@ local function update_state(t)
                 local output_path = skyscraper_config:read("main", "gameListFolder")
                 output_path = output_path and utils.strip_quotes(output_path) or "data/output"
                 local normalized_platform = utils.normalize_platform(t.platform)
-                local media_root = string.format("%s/%s/media", output_path, normalized_platform)
+                local work_dir = state.work_dirs and state.work_dirs[t.task_id]
+                local media_root = work_dir and consolidation_work.media_path(work_dir)
+                    or string.format("%s/%s/media", output_path, normalized_platform)
                 local folder, resolved = resolve_preview_output(state.selected_output)
                 state.selected_output = resolved
                 cover_preview_path = build_media_path(media_root, folder, t.title)
                 state.reload_preview = true
-                -- Copy game artwork
-                artwork.copy_to_catalogue(t.platform, t.title)
+                -- Consolidação em lote: a ROM gerada entra no lote da plataforma
+                -- e é publicada (com verificação) quando o lote enche ou no flush.
+                if state.consolidation then
+                    state.consolidation:add({source_path = t.source_path, platform = t.platform,
+                        title = t.title, catalogue_key = t.title, work_dir = work_dir})
+                    flush_idle_platforms()
+                else
+                    artwork.copy_to_catalogue(t.platform, t.title)
+                end
             elseif not t.success then
                 add_failed_task(t.source_path or t.title)
             end
@@ -1316,6 +1407,8 @@ local function update_state(t)
 
             -- Check if finished
             if state.scraping and state.tasks == 0 and not state.pipeline then
+                -- Lote final parcial: publica o restante antes do resumo.
+                flush_consolidation()
                 local grand_total = state.total
                 log.write(string.format("Finished scraping %d games. %d failed or skipped", grand_total,
                     #state.failed_tasks))
@@ -1948,8 +2041,18 @@ local function process_game_queue()
                     break
                 end
                 table.insert(state.tasks_in_progress, task)
+                -- Diretório exclusivo: metadados e mídias desta tarefa não
+                -- colidem com outras ROMs de mesmo nome nem com outros workers.
+                local work_dir = state.work_root
+                    and consolidation_work.task_dir(state.work_root, state.run_id, ready.task_id) or nil
+                if work_dir then
+                    state.work_dirs[ready.task_id] = work_dir
+                    nativefs.createDirectory(consolidation_work.media_path(work_dir))
+                end
+                task.work_dir = work_dir
                 skyscraper.update_artwork_chunk(ready.platform_path, ready.include_file,
-                    input_folder, platform, templates[current_template], ready.task_id, ready.filename, state.run_id)
+                    input_folder, platform, templates[current_template], ready.task_id, ready.filename, state.run_id,
+                    work_dir)
             end
         end
         ::next_ready::

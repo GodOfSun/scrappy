@@ -387,6 +387,9 @@ local function generate_command(config)
     if config.refresh then
         command = string.format('%s --refresh', command)
     end
+    if config.gamelist then
+        command = string.format('%s -g %s', command, rom_paths.quote(config.gamelist))
+    end
     if config.output then
         command = string.format('%s -o %s', command, rom_paths.quote(config.output))
     end
@@ -522,7 +525,10 @@ function skyscraper.update_artwork(rom_path, rom, input_folder, platform, artwor
     })
 end
 
-function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id, filename, run_id)
+-- work_dir (opcional): diretório de trabalho exclusivo da tarefa. A lista
+-- Pegasus vai para work_dir e as mídias para work_dir/media, então tarefas
+-- concorrentes nunca compartilham metadados nem imagens geradas.
+function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, platform, artwork, chunk_id, filename, run_id, work_dir)
     local artwork = WORK_DIR .. "/templates/" .. artwork .. ".xml"
 
     local update_command = generate_command({
@@ -533,11 +539,13 @@ function skyscraper.update_artwork_chunk(rom_path, include_file, input_folder, p
         -- The filename is known for production single-ROM chunks, so use argv instead.
         include_from = not filename and include_file or nil,
         rom = filename,
-        refresh = true
+        refresh = true,
+        gamelist = work_dir,
+        output = work_dir and (work_dir .. "/media") or nil
     })
     skyscraper.run(update_command, input_folder, platform, "generate", filename or ("chunk-" .. chunk_id), {
         task_id = chunk_id, include_file = include_file, filename = filename, run_id = run_id, rom_path = rom_path,
-        source_path = filename and rom_paths.source(rom_path, filename) or nil
+        source_path = filename and rom_paths.source(rom_path, filename) or nil, work_dir = work_dir
     })
 end
 

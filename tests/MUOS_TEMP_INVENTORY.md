@@ -97,3 +97,32 @@ Comandos e resultado em `tests/platform_cache_locking_trace.md`. Total em
 Nenhuma limpeza foi executada.
 
 O probe não altera a instalação, os caches reais, as ROMs nem o catálogo. Faz uma busca online por ROM PSP escolhida em cada modo.
+
+## Consolidação incremental — testes locais no aparelho (execução confirmada, 18/12/2026)
+
+Change `add-incremental-consolidation`. Só as suítes Lua (sem probe, sem
+rede, sem catálogo real). Sintaxe de `scenes/main.lua`, `helpers/artwork.lua`
+e `lib/skyscraper.lua` e sete suítes passaram.
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-consolidation-test.tar` | Pacote dos módulos Lua e testes | Envio confirmado |
+| `/tmp/scrappy-consolidation-test/` | Extração isolada do pacote | Execução confirmada; todas as suítes passaram |
+| `/tmp/lua_*` (diretório) | Criado por `tests/test_catalogue_publish.lua` para o teste de rename real | O teste passou, então foi removido pelo próprio teste; confirmar ausência na próxima inspeção |
+
+Nenhuma limpeza foi executada.
+
+## Consolidação incremental — tarefa 3.1 no app real (concluída e restaurada, 18/12/2026)
+
+Roteiro em `tests/incremental_consolidation_trace.md`. Os passos 0 a 5 foram
+executados, a verificação foi aprovada e a instalação foi restaurada (passo 6).
+Nenhuma limpeza foi executada.
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-consolidation-install.tar` | Pacote `lib`, `helpers`, `scenes` da árvore de trabalho | Envio confirmado |
+| `/mnt/sdcard/scrappy-consolidation-backup/install-e0ced57.tar` e `config.md5` | Backup da instalação (`lib`, `helpers`, `scenes`, `config.ini`) no estado `e0ced57` | Restauração feita com ele; pode ser removido na limpeza |
+| `/mnt/sdcard/scrappy-consolidation-catalogue/` | Catálogo isolado (`cataloguePath`) | Contém 3 jogos (9 arquivos); preservar como evidência até a limpeza |
+| `<gameListFolder>/.scrappy-work/` | Diretórios de trabalho do app; ROMs não consolidadas ficam aqui após a interrupção | `data/output/.scrappy-work/run-1/` com 5 diretórios de tarefa; a versão restaurada (`e0ced57`) não limpa esta pasta: remover na limpeza |
+| Instalação real `.scrappy/{lib,helpers,scenes,config.ini}` | Substituída temporariamente pela versão desta change | Restaurada no passo 6 (hashes de `e0ced57` conferidos) |
+| Cache real do Skyscraper (PSP) | Pode receber dados novos se alguma ROM PSP ainda não estiver no cache | Mudança normal de uso, não é temporário |

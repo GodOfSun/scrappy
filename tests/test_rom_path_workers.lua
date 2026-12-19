@@ -153,4 +153,16 @@ for i, event in ipairs(terminals) do
 end
 assert(#channels.SKYSCRAPER_GAME_QUEUE.values == 0, "Classic terminals must stay on ordered output channel")
 io.popen = real_popen
+
+-- Diretório de trabalho isolado: lista Pegasus em -g e mídias em -o próprios.
+channels.SKYSCRAPER_GEN_INPUT.values = {}
+local work_dir = "/out/.scrappy-work/run-1/inc-abc"
+engine.update_artwork_chunk("/roms/PSP", "inc", "PSP", "psp", "Cover 2D", "inc", "Game.iso", "run-1", work_dir)
+local isolated = channels.SKYSCRAPER_GEN_INPUT.values[1]
+assert(isolated.work_dir == work_dir)
+assert(isolated.command:find(" -g " .. paths.quote(work_dir), 1, true), isolated.command)
+assert(isolated.command:find(" -o " .. paths.quote(work_dir .. "/media"), 1, true), isolated.command)
+engine.update_artwork_chunk("/roms/PSP", "inc2", "PSP", "psp", "Cover 2D", "inc2", "Game.iso", "run-1")
+local shared = channels.SKYSCRAPER_GEN_INPUT.values[2]
+assert(not shared.command:find(" -g ", 1, true) and not shared.command:find(" -o ", 1, true))
 print("ROM worker identity tests passed")
