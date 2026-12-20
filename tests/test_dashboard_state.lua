@@ -15,6 +15,14 @@ assert(v1.gen_done == 4 and v1.gen_total == 10 and v1.game == "Game \"1\"\n" and
 assert(v1.logs[2] == "\1ctl", "caractere de controle escapado sem quebrar o JSON")
 assert(v1.schema == 2 and v1.status == "running" and v1.mode == "classic" and v1.counts == nil)
 
+-- Posição da plataforma: ausente vira 0/0 (desconhecida); presente sai como inteiro.
+assert(v1.platform_index == 0 and v1.platform_count == 0, "posição ausente = 0/0")
+local positioned = {}
+for k, v in pairs(base) do positioned[k] = v end
+positioned.platform_index, positioned.platform_count = 3, 16
+local pos = json.decode(DS.encode(positioned))
+assert(pos.platform_index == 3 and pos.platform_count == 16)
+
 -- v2: contadores e recuperação.
 local data = {}
 for k, v in pairs(base) do data[k] = v end

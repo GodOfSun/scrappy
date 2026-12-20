@@ -99,6 +99,8 @@ When the planner reaches a platform, it lists the folder, as it already does, so
 
 This covers the "Same count, different files" scenario without comparing counts. The cost is O(n) per platform after sorting.
 
+As implemented, the same single pass uses a by-name index of the loaded rows instead of two cursors. Each current ROM claims its row; unclaimed rows are dropped at the platform's next write. The result does not depend on call order, and the cost stays O(n).
+
 `classify` keeps today's verdicts (`skip`, `repair`, `changed`, `pending`). For a `consolidated` row, the output check becomes `getInfo(path)`, which must exist with `size == recorded`. It no longer reads the output or computes `djb2`. `M.digest` remains only where something other than resume uses it.
 
 The platform file is loaded inside the cooperative preparation coroutine, once per platform, and released at the end of that platform. The peak memory then stays proportional to the largest platform.

@@ -201,3 +201,12 @@ Roteiro em `tests/ui_responsiveness_trace.md`. Nenhum arquivo foi criado no apar
 - `/mnt/sdcard/scrappy-resp-bench/new-real-consumer/`: versão nova, Consumer, SFC real, offline. Monitor em `/tmp/resp-mon.pid`.
 - `new-real-consumer/` coletado (2 linhas Timing; sources_unchanged=yes).
 - `/mnt/sdcard/scrappy-resp-bench/new-3k-cancel/`: versão nova, Consumer, fixture 3k, teste de cancelamento com B durante a preparação. Monitor em `/tmp/resp-mon.pid`.
+
+## simplify-scrape-checkpoint (20/12/2026)
+
+- Instalados por cima da versão de `improve-ui-responsiveness`: `lib/scrape_checkpoint.lua`, `lib/scrape_resume.lua`, `lib/scrape_prep.lua`, `lib/dashboard_state.lua`, `lib/ui_metrics.lua`, `scenes/main.lua`, `scripts/scrape_dashboard.py` (md5 conferido). Backup dos anteriores: `/mnt/sdcard/scrappy-ckpt-antes.tar`. Pacote: `/tmp/scrappy-ckpt-test.tar`, `/tmp/ckpt.md5`.
+- `.scrappy/data/checkpoints/`: no primeiro start, os `scrape-job.0/.1` dos testes anteriores vão para `legacy/`; o job novo fica em `current/` e o anterior em `previous/`.
+- `/mnt/sdcard/scrappy-resp-bench/ckpt-a2600-consumer/`: Consumer, pasta real `/mnt/sdcard/Roms/A2600` (602 entradas, só leitura), offline com o cache `atari2600` (236 ROMs), catálogo isolado. Monitor em `/tmp/resp-mon.pid`.
+- `/mnt/sdcard/scrappy-resp-bench/ckpt-a2600-consumer/` coletado (9 linhas Timing; sources_unchanged=yes).
+- `/mnt/sdcard/scrappy-resp-bench/ckpt-a2600-classic/`: Classic, mesma pasta A2600, offline, catálogo isolado; B + Resume e corte de energia. Monitor em `/tmp/resp-mon.pid` (some no corte de energia).
+- `ckpt-a2600-classic` coletado (B, corte de energia e Resume; o log fica em `.scrappy/logs/scrappy-2026-12-20-14-49.log` e `-14-52.log`).

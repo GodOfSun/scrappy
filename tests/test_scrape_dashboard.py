@@ -37,6 +37,17 @@ class NormalizeStateTest(unittest.TestCase):
         self.assertEqual(counts["pending"], 5)
         self.assertEqual(rom_sum(counts), counts["total"])
 
+    def test_platform_position(self):
+        raw = fixture("v2_stopping.json")
+        raw["platform_index"], raw["platform_count"] = 3, 16
+        state = dashboard.normalize_state(raw)
+        self.assertEqual((state["platform_index"], state["platform_count"]), (3, 16))
+        # Older Scrappy (field absent) or garbage: 0/0, rendered as unknown.
+        old = dashboard.normalize_state(fixture("v1_generating.json"))
+        self.assertEqual((old["platform_index"], old["platform_count"]), (0, 0))
+        raw["platform_index"] = "x"
+        self.assertEqual(dashboard.normalize_state(raw)["platform_index"], 0)
+
     def test_v1_finished(self):
         state = dashboard.normalize_state(fixture("v1_finished.json"))
         self.assertTrue(state["finished"])

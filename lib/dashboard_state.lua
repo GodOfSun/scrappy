@@ -54,6 +54,9 @@ function M.encode(data)
     p[#p + 1] = '"gen_done":' .. int(data.gen_done)
     p[#p + 1] = '"gen_total":' .. int(data.gen_total)
     p[#p + 1] = '"pending_platforms":' .. int(data.pending_platforms)
+    -- Posição "plataforma N de M" (0/0 = desconhecida).
+    p[#p + 1] = '"platform_index":' .. int(data.platform_index)
+    p[#p + 1] = '"platform_count":' .. int(data.platform_count)
     p[#p + 1] = '"theme":' .. str(data.theme)
     p[#p + 1] = '"accent":' .. str(data.accent)
     if data.shutdown then p[#p + 1] = '"shutdown":true' end

@@ -178,7 +178,15 @@ end
 function M.plan(ctx, ctl)
     local plan = {adds = {}, platforms = {}, map = {}, tasks = 0, failed = {}, resumed = 0, any_selected = false}
     ctl:set_phase("discovery")
-    local platforms = ctx.platforms
+    -- Ordem alfabética da pasta (sem diferenciar maiúsculas), igual nos dois
+    -- modos: a posição "plataforma N de M" e a retomada dependem dela.
+    local platforms = {}
+    for i, p in ipairs(ctx.platforms) do platforms[i] = p end
+    table.sort(platforms, function(a, b)
+        local la, lb = a.src:lower(), b.src:lower()
+        if la ~= lb then return la < lb end
+        return a.src < b.src
+    end)
     ctl.platforms_total = #platforms
     for _, p in ipairs(platforms) do
         local src, dest = p.src, p.dest
@@ -219,7 +227,7 @@ function M.plan(ctx, ctl)
 
                 if ctx.checkpoint then
                     local verdict = ctx.checkpoint:plan(source_path, dest, ctx.cache_key(dest),
-                        ctx.rom_attributes(source_path))
+                        ctx.rom_attributes(source_path), src, rom)
                     if verdict == "skip" then
                         local entry = {
                             title = game_title, game_file = rom, filename = rom,
@@ -274,6 +282,8 @@ function M.plan(ctx, ctl)
                 ctl:tick()
             end
             plan.platforms[#plan.platforms + 1] = group
+            -- Libera o índice do progresso anterior desta plataforma.
+            if ctx.checkpoint and ctx.checkpoint.finish_platform then ctx.checkpoint:finish_platform(src) end
         end
         ::skip::
         ctl.platforms_done = ctl.platforms_done + 1
@@ -281,6 +291,16 @@ function M.plan(ctx, ctl)
         ctl:tick()
     end
     return plan
+end
+
+-- Pastas com trabalho planejado, na ordem do plano: a base da posição
+-- "plataforma N de M". Plataforma sem ROMs ou só com ROMs retomadas não conta.
+function M.work_order(plan)
+    local order = {}
+    for _, group in ipairs(plan.platforms or {}) do
+        if #group.game_list > 0 then order[#order + 1] = group.src end
+    end
+    return order
 end
 
 -- Equivalente fatiado de artwork.process_cached_data: lê quickid/db de cada

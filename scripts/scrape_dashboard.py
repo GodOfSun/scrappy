@@ -908,6 +908,10 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
                 statPhase.textContent = d.mode === 'consumer' ? 'Consumer' : 'Classic';
                 statPhase.title = 'Scraping mode';
             }
+            // Platform position (N of M); 0/0 when unknown (older Scrappy or no work).
+            if (status !== 'preparing' && d.platform_count > 0 && d.platform_index > 0) {
+                phaseTitle.textContent += ' (platform ' + d.platform_index + ' of ' + d.platform_count + ')';
+            }
             if (status === 'preparing') {
                 // Preparing: phase and discovered count only; the final total is not known yet.
                 phaseTitle.textContent = 'Preparing...';
@@ -1074,7 +1078,7 @@ STATUSES = ("idle", "preparing", "running", "stopping", "finished", "cancelled",
 # Only these fields reach the browser; anything else in the state file
 # (configuration, credentials, future internals) is dropped.
 STRING_FIELDS = ("phase", "platform", "game", "source", "fetch_progress", "eta", "elapsed", "theme", "accent")
-INT_FIELDS = ("gen_done", "gen_total", "pending_platforms")
+INT_FIELDS = ("gen_done", "gen_total", "pending_platforms", "platform_index", "platform_count")
 
 
 def _int(value):

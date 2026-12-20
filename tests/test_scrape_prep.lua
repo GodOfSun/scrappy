@@ -6,6 +6,7 @@ local Ledger = require("lib.scrape_ledger")
 local Pipeline = require("lib.scrape_pipeline")
 local Resume = require("lib.scrape_resume")
 local Journal = require("lib.scrape_checkpoint")
+local MemoryFs = require("tests.support.memory_fs")
 
 ---------------------------------------------------------------------------
 -- Fixture: sistema de arquivos falso e relógio determinístico (cada chamada
@@ -106,7 +107,15 @@ end
 ---------------------------------------------------------------------------
 local function reference(ctx, ledger, pipeline, dispatch)
     local game_file_map, queued, tasks, failed, resumed = {}, {}, 0, {}, 0
-    for _, p in ipairs(ctx.platforms) do
+    -- Ordem alfabética das pastas (simplify-scrape-checkpoint), igual à do planejador.
+    local ordered = {}
+    for i, p in ipairs(ctx.platforms) do ordered[i] = p end
+    table.sort(ordered, function(a, b)
+        local la, lb = a.src:lower(), b.src:lower()
+        if la ~= lb then return la < lb end
+        return a.src < b.src
+    end)
+    for _, p in ipairs(ordered) do
         local src, dest = p.src, p.dest
         if not ctx.selected[src] or ctx.selected[src] == "0" or dest == "unmapped" then goto skip end
         do
@@ -449,24 +458,23 @@ end
 -- 8. Checkpoint real: cancelar a preparação descarta o job sem gravar; o
 -- journal em disco e o job anterior ficam intactos e podem ser retomados.
 do
-    local files = {}
-    local fs = {read = function(p) return files[p] end,
-        write = function(p, b) files[p] = b; return true end,
-        rename = function(a, b) files[b] = files[a]; files[a] = nil; return true end}
-    local journal = Journal.new("/ck/job", fs)
+    local fs = MemoryFs.new()
+    local files = fs.files
+    local journal = Journal.new("/ck", fs)
     journal:load()
-    local job0 = Resume.start(journal, {action = "fresh"}, "profile-A", nil, {fs = fs})
-    job0:plan("/roms/SNES/Zelda.sfc", "snes", "c", {size = 1, modtime = 1})
+    local job0 = Resume.start(journal, {action = "fresh"}, "profile-A", nil, {fs = fs, info = fs.info})
+    job0:plan("/roms/SNES/Zelda.sfc", "snes", "c", {size = 1, modtime = 1}, "SNES", "Zelda.sfc")
+    job0:set_order({"SNES"})
     job0:phase("/roms/SNES/Zelda.sfc", "fetching")
     assert(job0:close(false))
     local snapshot = {}
     for k, v in pairs(files) do snapshot[k] = v end
 
-    local j2 = Journal.new("/ck/job", fs)
+    local j2 = Journal.new("/ck", fs)
     local loaded = j2:load()
     local decision = Resume.decide(loaded, nil, "profile-A", {})
     assert(decision.action == "resume")
-    local job = Resume.start(j2, decision, "profile-A", nil, {fs = {read = fs.read}})
+    local job = Resume.start(j2, decision, "profile-A", nil, {fs = fs, info = fs.info})
     assert(job, "job aberto para a preparação")
     local ctx = make_ctx(fixture(500), {checkpoint = job})
     local ctl = Prep.controller({clock = clock})
@@ -477,9 +485,75 @@ do
     for k, v in pairs(snapshot) do assert(files[k] == v, "journal intacto: " .. k) end
     for k in pairs(files) do assert(snapshot[k], "nenhum arquivo novo: " .. k) end
     -- A posse foi liberada: o job anterior ainda pode ser retomado.
-    local j3 = Journal.new("/ck/job", fs)
+    local j3 = Journal.new("/ck", fs)
     local again = Resume.decide(j3:load(), nil, "profile-A", {})
     assert(again.action == "resume" and Resume.start(j3, again, "profile-A", nil), "retomada após cancelamento")
+end
+
+-- 8b. Ordem alfabética das pastas, independente da ordem do config.
+do
+    local ctx = make_ctx(fixture(), {platforms = {
+        {src = "SNES", dest = "snes"}, {src = "gba", dest = "gba"}, {src = "DOS", dest = "pc"}}})
+    ctx.selected = {SNES = "1", gba = "1", DOS = "1"}
+    ctx.platform_path = function(src) return "/roms/" .. (src == "gba" and "GBA" or src) end
+    local status, plan = run(Prep.controller({clock = clock}), function(c) return Prep.plan(ctx, c) end)
+    assert(status == "done")
+    local order = {}
+    for _, g in ipairs(plan.platforms) do order[#order + 1] = g.src end
+    assert(table.concat(order, ",") == "DOS,gba,SNES", table.concat(order, ","))
+end
+
+-- 8c. Paridade: job interrompido no Classic retoma igual no Classic e no Consumer.
+do
+    local fs = MemoryFs.new()
+    local function open_job()
+        local journal = Journal.new("/ck-parity", fs)
+        local summary, warning = journal:load()
+        local decision = Resume.decide(summary, warning, "profile-A", {})
+        return assert(Resume.start(journal, decision, "profile-A", nil, {fs = fs, info = fs.info})), decision
+    end
+    local job = open_job()
+    local ctx = make_ctx(fixture(), {checkpoint = job})
+    local status, plan = run(Prep.controller({clock = clock}), function(c) return Prep.plan(ctx, c) end)
+    assert(status == "done")
+    local order = Prep.work_order(plan)
+    -- EMPTY (sem ROMs) e N64 (não mapeada) não contam em M.
+    for _, f in ipairs(order) do assert(f ~= "EMPTY" and f ~= "N64" and f ~= "UNSEL", f) end
+    assert(#order >= 3, "plataformas com trabalho: " .. table.concat(order, ","))
+    job:set_order(order)
+    -- "Publica" metade das entradas e interrompe (close(false)).
+    local published = {}
+    for i, add in ipairs(plan.adds) do
+        local e = add.entry
+        if i % 2 == 1 and not e.outcome then
+            local out = "/cat/" .. e.source_path:gsub("/", "_") .. ".png"
+            fs.files[out] = "PNG"
+            if job:consolidated(e.source_path, {box = {ok = true, path = out}}) then published[e.source_path] = true end
+        end
+    end
+    assert(next(published), "algo publicado")
+    assert(job:close(false))
+    local function skipped(mode)
+        local resumed_job, decision = open_job()
+        assert(decision.action == "resume")
+        local c2 = make_ctx(fixture(), {checkpoint = resumed_job})
+        c2.pipeline = mode == "consumer"
+        local st, p2 = run(Prep.controller({clock = clock}), function(c) return Prep.plan(c2, c) end)
+        assert(st == "done")
+        local set = {}
+        for _, add in ipairs(p2.adds) do if add.entry.resumed then set[#set + 1] = add.entry.source_path end end
+        table.sort(set)
+        resumed_job:discard()
+        return table.concat(set, "|"), #set
+    end
+    -- Plataforma só com ROMs retomadas também não conta.
+    assert(#Prep.work_order({platforms = {{src = "A", game_list = {}}, {src = "B", game_list = {{}}}}}) == 1)
+    local classic, n = skipped("classic")
+    local consumer = skipped("consumer")
+    local count = 0
+    for _ in pairs(published) do count = count + 1 end
+    assert(n == count, "todas as publicadas são puladas: " .. n .. "/" .. count)
+    assert(classic == consumer, "mesmo conjunto pulado nos dois modos")
 end
 
 -- 9. Nenhum trabalho: plano vazio termina (sem estado de preparação eterno).

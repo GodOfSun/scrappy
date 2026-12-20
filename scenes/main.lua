@@ -436,10 +436,35 @@ local function output_profile()
         provider_routes = skyscraper.provider_profile()})
 end
 
+local checkpoint_fs = nil
 local function checkpoint_journal()
     local dir = WORK_DIR .. "/data/checkpoints"
     if not nativefs.getInfo(dir) then nativefs.createDirectory(dir) end
-    return Journal.new(dir .. "/scrape-job")
+    if not checkpoint_fs then
+        checkpoint_fs = setmetatable({
+            list = function(d) return nativefs.getDirectoryItems(d) or {} end,
+            info = nativefs.getInfo,
+            mkdir = nativefs.createDirectory,
+        }, {__index = Journal.default_fs()})
+    end
+    return Journal.new(dir, checkpoint_fs)
+end
+
+-- Posição "plataforma N de M" (simplify-scrape-checkpoint): segue a pasta da
+-- ROM com atividade mais recente; M conta só plataformas com trabalho.
+local function position_label(name)
+    if (state.platform_count or 0) > 0 and (state.platform_index or 0) > 0 then
+        return string.format("%d of %d: %s", state.platform_index, state.platform_count, name or "N/A")
+    end
+    return name or "N/A"
+end
+
+local function note_platform(folder)
+    local job = state.checkpoint
+    if not job or not folder or not job:set_current(folder) then return end
+    local index, count = job:position()
+    state.platform_index, state.platform_count, state.platform_folder = index, count, folder
+    log.write(string.format("Platform %d of %d: %s", index, count, folder))
 end
 
 local function read_scrape_settings()
@@ -817,6 +842,13 @@ local function install_plan(run, result)
     local plan = result.plan
     prep_job = nil
     state.checkpoint = result.job
+    state.platform_index, state.platform_count, state.platform_folder = 0, 0, nil
+    if result.job then
+        local order = Prep.work_order(plan)
+        result.job:set_order(order)
+        state.platform_count = #order
+        if order[1] then note_platform(order[1]) end
+    end
     state.resumed_count = plan.resumed
     state.recovery = result.job and {action = result.job.action, resumed = plan.resumed} or nil
     if result.caches then
@@ -1050,6 +1082,9 @@ function write_dashboard_state(extra)
     if data.eta == nil then data.eta = dashboard_eta end
     if data.elapsed == nil then data.elapsed = dashboard_elapsed end
     if data.pending_platforms == nil then data.pending_platforms = state.pending_platforms or 0 end
+    if data.platform_index == nil and not preparing then
+        data.platform_index, data.platform_count = state.platform_index or 0, state.platform_count or 0
+    end
 
     -- Current game/platform from scraping window UI
     if scraping_window and not preparing then
@@ -1346,6 +1381,7 @@ local function pump_pipeline()
         return
     end
     state.include_files[include_file] = true
+    note_platform(entry.input_folder)
     if phase == "fetch" then
         state.pipeline_fetch_id = include_file
         state.pending_platforms = 1
@@ -1386,6 +1422,7 @@ local function update_state(t)
             if t.phase == "fetch" then entry.downloaded = true else entry.generated = true end
         end
         state.progress_dirty = true
+        note_platform(entry.input_folder)
         if state.checkpoint then
             if t.phase == "fetch" and t.outcome == "success" and state.pipeline then
                 -- accept_terminal já rebaixou um fetch sem cache persistido verificado.
@@ -1480,7 +1517,7 @@ local function update_state(t)
         if t.platform_started then
             local ui_platform = scraping_window ^ "platform"
             if ui_platform then
-                ui_platform.text = muos.platforms[t.platform_started] or t.platform_started or "N/A"
+                ui_platform.text = position_label(muos.platforms[t.platform_started] or t.platform_started)
             end
             local ui_source = scraping_window ^ "scraper_source"
             if ui_source and state.fetch_phase then
@@ -1521,7 +1558,7 @@ local function update_state(t)
         local ui_fetch_progress = scraping_window ^ "fetch_progress"
         -- Update UI
         if ui_platform then
-            ui_platform.text = (t.platform and muos.platforms[t.platform]) or t.platform or "N/A"
+            ui_platform.text = position_label((t.platform and muos.platforms[t.platform]) or t.platform)
         end
         if ui_game then
             ui_game.text = t.title or "N/A"
@@ -1699,8 +1736,11 @@ local function draw_recovery_popup()
     local title, msg, buttons
     if prompt.kind == "resume" then
         title = "Interrupted job found"
-        msg = string.format("A previous scrape stopped before finishing (%d ROMs tracked).\n"
-            .. "Resume skips only ROMs whose published artwork is verified unchanged.", prompt.rows or 0)
+        local where = (prompt.platform_count or 0) > 0 and (prompt.platform_index or 0) > 0
+            and string.format(" at platform %d of %d (%s)", prompt.platform_index, prompt.platform_count,
+                tostring(prompt.platform_name)) or ""
+        msg = string.format("A previous scrape stopped%s with %d ROMs completed.\n"
+            .. "Resume skips ROMs whose published artwork is still present and unchanged in size.", where, prompt.rows or 0)
         buttons = {{button_a_icon, "Resume"}, {button_x_icon, "Start fresh"}, {button_b_icon, "Cancel"}}
     else
         title = "Previous job is incompatible"
@@ -2345,6 +2385,7 @@ local function process_game_queue()
                     break
                 end
                 table.insert(state.tasks_in_progress, task)
+                note_platform(input_folder)
                 -- Diretório exclusivo: metadados e mídias desta tarefa não
                 -- colidem com outras ROMs de mesmo nome nem com outros workers.
                 local work_dir = state.work_root
