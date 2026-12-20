@@ -71,4 +71,16 @@ for _, line in pairs(lines) do assert(#line < 80, "linha de contagem curta em 64
 c = Progress.counts({})
 assert(c.total == 0 and Progress.fraction(c) == 0)
 
+-- Publicação assíncrona: gerado, em cópia e consolidado são contagens distintas.
+c = Progress.counts({["/r/a"] = {downloaded = true, generated = true, outcome = "success"},
+    ["/r/b"] = {downloaded = true, generated = true, outcome = "success"}}, {["/r/a"] = {status = "consolidated"}})
+c.publishing = 1
+assert(c.generated == 2 and c.consolidated == 1 and c.pending == 1 and c.completed == 1)
+lines = Progress.lines(c)
+assert(lines.output:find("Generated: 2 | Consolidated: 1 | Publishing: 1", 1, true), lines.output)
+assert(#lines.output < 80, "linha curta em 640x480")
+assert(not Progress.lines(Progress.counts({})).output:find("Publishing", 1, true), "oculto sem cópias em andamento")
+-- Parada durante a cópia: a fila continua visível ao lado de "Stopping safely".
+assert(Progress.lines(c, "stopping").outcome:find("Stopping safely", 1, true))
+
 print("test_scrape_progress: OK")

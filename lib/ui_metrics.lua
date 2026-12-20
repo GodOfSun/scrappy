@@ -26,6 +26,10 @@ function M.enabled_from(read_config, getenv)
     return e == "1" or e == "true"
 end
 
+-- Limites superiores (s) do histograma de intervalos entre updates; o p95 é
+-- o limite do balde que alcança 95% (o último balde usa o maior intervalo).
+M.GAP_EDGES = {0.016, 0.033, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10}
+
 -- opts: enabled, clock (s), memory (KB), write (linha de log), gap_limit
 function M.new(opts)
     opts = opts or {}
@@ -42,6 +46,7 @@ function M:reset(label)
     self.order = {}
     self.started_at, self.phase_name, self.phase_at = nil, nil, nil
     self.last_tick, self.max_gap, self.gaps_over = nil, 0, 0
+    self.gap_count, self.gap_sum, self.gap_buckets = 0, 0, {}
     self.cancel_at = nil
     self.peak_kb = 0
 end
@@ -90,8 +95,26 @@ function M:tick()
         local gap = now - self.last_tick
         if gap > self.max_gap then self.max_gap = gap end
         if gap > self.gap_limit then self.gaps_over = self.gaps_over + 1 end
+        self.gap_count, self.gap_sum = self.gap_count + 1, self.gap_sum + gap
+        local bucket = #M.GAP_EDGES + 1
+        for i, edge in ipairs(M.GAP_EDGES) do
+            if gap <= edge then bucket = i; break end
+        end
+        self.gap_buckets[bucket] = (self.gap_buckets[bucket] or 0) + 1
     end
     self.last_tick = now
+end
+
+-- Média e p95 (limite do balde) dos intervalos entre updates desde start.
+function M:gap_stats()
+    if self.gap_count == 0 then return 0, 0 end
+    local target, seen = math.ceil(self.gap_count * 0.95), 0
+    local p95 = self.max_gap
+    for i = 1, #M.GAP_EDGES + 1 do
+        seen = seen + (self.gap_buckets[i] or 0)
+        if seen >= target then p95 = M.GAP_EDGES[i] and math.min(M.GAP_EDGES[i], self.max_gap) or self.max_gap; break end
+    end
+    return self.gap_sum / self.gap_count, p95
 end
 
 function M:cancel_requested()
@@ -124,6 +147,7 @@ function M:snapshot()
     local out = {}
     for _, key in ipairs(self.order) do out[key] = self.values[key] end
     out.max_gap, out.gaps_over, out.peak_kb = self.max_gap, self.gaps_over, self.peak_kb
+    out.mean_gap, out.p95_gap = self:gap_stats()
     return out
 end
 
@@ -140,6 +164,9 @@ function M:report(reason)
     end
     parts[#parts + 1] = string.format("max_gap=%.0fms", self.max_gap * 1000)
     parts[#parts + 1] = string.format("gaps_over_%dms=%d", self.gap_limit * 1000, self.gaps_over)
+    local mean_gap, p95_gap = self:gap_stats()
+    parts[#parts + 1] = string.format("mean_gap=%.1fms", mean_gap * 1000)
+    parts[#parts + 1] = string.format("p95_gap=%.0fms", p95_gap * 1000)
     parts[#parts + 1] = string.format("peak_kb=%.0f", self.peak_kb)
     local line = string.format("Timing: %s%s %s", self.label or "run", reason and (" [" .. reason .. "]") or "",
         table.concat(parts, " "))

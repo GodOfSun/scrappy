@@ -246,6 +246,8 @@ local cache_locks = CacheLock.new()
 local run_sequence = 0
 
 local ConsolidationBatch = require("lib.consolidation_batch")
+local PublicationControl = require("lib.publication_control")
+local publication_job = require("lib.publication_job")
 local consolidation_work = require("lib.consolidation_work")
 local Journal = require("lib.scrape_checkpoint")
 local Resume = require("lib.scrape_resume")
@@ -296,7 +298,9 @@ local SUMMARY_DETAIL_LIMIT = 12
 
 local function progress_counts()
     if not state.ledger then return nil end
-    return Progress.counts(state.ledger.entries, state.consolidation and state.consolidation.results)
+    local c = Progress.counts(state.ledger.entries, state.consolidation and state.consolidation.results)
+    c.publishing = state.consolidation and state.consolidation:queue_depth() or 0
+    return c
 end
 
 -- Contadores por fase na janela de scraping (fonte: ledger + consolidação).
@@ -380,17 +384,72 @@ local function get_required_output_types_for_current_template()
     return output_types
 end
 
--- Publica no catálogo uma ROM gerada, lendo apenas o diretório de trabalho
+-- Opções de publicação de uma ROM gerada: lê apenas o diretório de trabalho
 -- da própria tarefa (já encerrada).
-local function publish_generated(item)
-    local opts = nil
-    if item.work_dir then
-        opts = {media_path = consolidation_work.media_path(item.work_dir),
-            metadata_files = consolidation_work.metadata_files(item.work_dir, item.platform,
-                utils.normalize_platform(item.platform)),
-            template_outputs = get_required_output_types_for_current_template()}
+local function publication_options(item)
+    if not item.work_dir then return nil end
+    return {media_path = consolidation_work.media_path(item.work_dir),
+        metadata_files = consolidation_work.metadata_files(item.work_dir, item.platform,
+            utils.normalize_platform(item.platform)),
+        template_outputs = get_required_output_types_for_current_template()}
+end
+
+-- Publicador único (thread). Só o scheduler (esta cena) aceita resultados.
+local publication_thread = nil
+local function publication_alive()
+    if not publication_thread then return true end
+    if publication_thread:isRunning() then return true end
+    return false, tostring(publication_thread:getError() or "publisher thread stopped")
+end
+
+local function publication_send(request)
+    if not publication_thread then
+        local ok, thread = pcall(love.thread.newThread, "lib/backend/publication_backend.lua")
+        if not ok or not thread then
+            log.write("Publication worker unavailable: " .. tostring(thread))
+            return false
+        end
+        -- Pedidos e resultados de uma execução anterior não pertencem a esta thread.
+        channels.PUBLICATION_REQUEST:clear()
+        channels.PUBLICATION_RESULT:clear()
+        channels.PUBLICATION_ABORT:clear()
+        publication_thread = thread
+        thread:start()
     end
-    return artwork.copy_to_catalogue(item.platform, item.title, opts)
+    channels.PUBLICATION_REQUEST:push(request)
+    return true
+end
+
+-- Remove o diretório de trabalho de uma ROM já consolidada fora da UI; sem
+-- publicador, mantém a remoção direta de antes.
+local function release_work_dir(root, path)
+    if not consolidation_work.is_owned(root, path) then return end
+    local control = state.publication
+    if control and not control.dead and publication_alive()
+        and publication_send({op = "cleanup", root = root, path = path, run_id = state.consolidation and state.consolidation.run_id}) then
+        return
+    end
+    consolidation_work.remove(root, path)
+end
+
+-- Despacho de uma ROM gerada ao publicador. Resolve na UI só o que é leitura
+-- pequena (caminhos, metadados, bytes de grid) e envia um descritor de dados.
+local function publication_submit(item, meta)
+    log.write(string.format("Copying artwork for %s: %s", item.platform, tostring(item.title)))
+    local spec, failure = metrics:measure("publication_spec", artwork.publication_spec, item.platform, item.title,
+        publication_options(item))
+    if not spec then return "done", failure end
+    local desc, why = publication_job.descriptor({run_id = meta.run_id, task_id = meta.task_id, attempt = meta.attempt,
+        source_path = item.source_path, platform = item.platform}, spec)
+    if not desc then return false, why end
+    local control = state.publication
+    if not (control and control.dead) and metrics:measure("publication_send", function()
+        return publication_alive() and publication_send(desc)
+    end) then return true end
+    -- Sem publicador: publica aqui, como antes desta mudança.
+    local result = publication_job.execute(spec)
+    artwork.log_publication(item.platform, item.title, result)
+    return "done", result
 end
 
 -- No fim da execução libera os diretórios das ROMs consolidadas; os das que
@@ -399,7 +458,8 @@ local function release_consolidated_work()
     if not state.consolidation or not state.work_root then return end
     for _, result in pairs(state.consolidation.results) do
         if result.status == "consolidated" and result.item and result.item.work_dir then
-            consolidation_work.remove(state.work_root, result.item.work_dir)
+            release_work_dir(state.work_root, result.item.work_dir)
+            result.item.work_dir = nil
         end
     end
 end
@@ -512,21 +572,31 @@ local function rom_attributes(source_path)
     return {size = info.size, modtime = info.modtime}
 end
 
-local function new_consolidation(target)
-    return ConsolidationBatch.new(target, function(item)
-        local result = publish_generated(item)
-        local job = state.checkpoint
-        if job then
-            if result and result.status == "consolidated" then
-                if not job:consolidated(item.source_path, result.outputs) then
-                    log.write("Checkpoint: consolidated output not readable back: " .. item.source_path)
-                end
-            else
-                job:phase(item.source_path, "failed")
-            end
+-- Só o scheduler grava o checkpoint, e só depois do resultado verificado e
+-- correlacionado do publicador.
+local function acknowledge_publication(result)
+    local item = result.item
+    artwork.log_publication(item.platform, tostring(item.title), result)
+    state.progress_dirty = true
+    local job = state.checkpoint
+    if not job then return end
+    if result.status == "consolidated" then
+        if not job:consolidated(item.source_path, result.outputs) then
+            log.write("Checkpoint: consolidated output not readable back: " .. item.source_path)
         end
-        return result
-    end)
+    else
+        job:phase(item.source_path, "failed")
+    end
+end
+
+local function new_consolidation(target, run_id)
+    local batch = ConsolidationBatch.new(target, nil, {submit = publication_submit, run_id = run_id,
+        on_result = acknowledge_publication})
+    local control = PublicationControl.new({batch = batch,
+        pop = function() return channels.PUBLICATION_RESULT:pop() end,
+        signal_abort = function(id) channels.PUBLICATION_ABORT:push(id) end,
+        alive = publication_alive})
+    return batch, control
 end
 
 -- Descarrega lotes parciais de plataformas sem trabalho restante. Uma única
@@ -561,12 +631,42 @@ local function flush_idle_platforms()
     return metrics:measure("flush_idle_platforms", flush_idle_platforms_now)
 end
 
-local function flush_consolidation()
-    metrics:measure("flush_consolidation", function()
-        if state.consolidation then state.consolidation:flush() end
+-- Fim normal ("finish") ou cancelamento ("halt"): drenagem sem bloqueio. O
+-- lote parcial final é enviado no fim normal; no cancelamento, a cópia ativa
+-- termina e os verificados são registrados (o que não começou continua
+-- elegível). `after` roda quando o publicador confirmou tudo.
+local function settle_publication(kind, after)
+    local control = state.publication
+    if not control then after(); return end
+    local function done()
         checkpoint_flush()
         release_consolidated_work()
+        after()
+    end
+    metrics:measure("settle_publication", function()
+        if kind == "finish" then control:finish(done) else control:halt(done) end
     end)
+    if control:busy() and scraping_window then
+        scraping_window.title = kind == "finish" and "Publishing artwork..." or "Stopping safely..."
+    end
+end
+
+local function publication_busy()
+    return state.publication ~= nil and state.publication:busy()
+end
+
+-- Resultados do publicador (um passo curto por quadro).
+local function pump_publication()
+    local control = state.publication
+    if not control then
+        for _ = 1, 16 do if channels.PUBLICATION_RESULT:pop() == nil then break end end
+        return
+    end
+    local settled = metrics:measure("publication_pump", control.pump, control)
+    if settled > 0 then
+        state.progress_dirty = true
+        checkpoint_flush()
+    end
 end
 
 local function resolve_preview_output(preferred_type)
@@ -841,6 +941,9 @@ end
 local function install_plan(run, result)
     local plan = result.plan
     prep_job = nil
+    -- Durante a execução em lote só o escalonador usa o motor; HOME/XDG
+    -- privados por slot quando processos podem se sobrepor (engineWorkspaces).
+    skyscraper.begin_bulk(run.settings, user_config:read("main", "engineWorkspaces"))
     state.checkpoint = result.job
     state.platform_index, state.platform_count, state.platform_folder = 0, 0, nil
     if result.job then
@@ -856,7 +959,7 @@ local function install_plan(run, result)
     end
     -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
     -- padrão 25) publicados com verificação; o resto sai no flush final.
-    state.consolidation = new_consolidation(run.settings.batch)
+    state.consolidation, state.publication = new_consolidation(run.settings.batch, state.run_id)
     state.work_dirs = {}
     state.work_root = run.work_root
     state.ledger = result.ledger
@@ -1009,6 +1112,7 @@ local function scrape_platforms(recovery_choice, keep_metrics)
     -- fica pronto; até lá nada de execuções anteriores é exibido como atual.
     state.ledger = nil
     state.consolidation = nil
+    state.publication = nil
     state.pipeline = nil
     state.pipeline_fetch_id = nil
     state.settings = settings
@@ -1198,16 +1302,15 @@ local function toggle_dashboard_server()
 end
 
 -- Stops all scraping and clears queue
-local function halt_scraping(reason)
+local complete_halt
+local function halt_scraping(reason, title, fallback_text)
+    -- Já está encerrando (esperando a cópia ativa terminar).
+    if state.publication and state.publication:waiting_kind() == "halt" then return end
     -- Clear UI output channel
     channels.TASK_OUTPUT:clear()
 
     log.write("Halting scraping...")
     if state.pipeline then state.pipeline:cancel(reason and "pending" or "cancelled") end
-    -- ROMs cuja geração já terminou (processo encerrado) continuam válidas:
-    -- publica o que estava no lote; tarefas interrompidas nunca entraram nele.
-    flush_consolidation()
-    close_checkpoint(false)
 
     -- Restart threads to ensure clean state. Caches held by interrupted
     -- children are released only if their termination is confirmed.
@@ -1215,6 +1318,17 @@ local function halt_scraping(reason)
     state.termination_unconfirmed = cache_locks:suspended()
     for name in pairs(state.include_files or {}) do os.remove(name) end
     state.include_files = {}
+
+    -- ROMs cuja geração já terminou continuam válidas: a cópia ativa do
+    -- publicador termina e é registrada; o que não começou continua elegível.
+    -- Tarefas interrompidas nunca entraram no lote. Nada novo começa até o
+    -- publicador confirmar (sem bloquear a UI).
+    state.stopping = true
+    settle_publication("halt", function() complete_halt(reason, title, fallback_text) end)
+end
+
+complete_halt = function(reason, title, fallback_text)
+    close_checkpoint(false)
 
     -- Execução parcial nunca é marcada como concluída.
     local kind = reason and "stopped" or "cancelled"
@@ -1247,6 +1361,20 @@ local function halt_scraping(reason)
     end
     metrics:report(kind)
     if not reason and state.ledger then show_info_window("Scraping cancelled", summary_text("cancelled")) end
+    -- A janela só abre depois do ledger fechado (a parada pode esperar o publicador).
+    if reason then
+        show_info_window(title or "Scraping stopped", state.ledger and summary_text("stopped") or fallback_text)
+    end
+end
+
+-- O publicador encerrou (confirmado): sem ele não há admissão nem conclusão
+-- honesta; para a execução, mantendo o que já foi verificado.
+local function check_publication_failure()
+    local control = state.publication
+    if control and control.dead and state.scraping and not control:busy() then
+        log.write("Publisher stopped: " .. tostring(control.dead))
+        halt_scraping("Publication stopped: " .. tostring(control.dead))
+    end
 end
 
 -- Cancelamento cooperativo: mostra "parando" e só encerra os processos no
@@ -1340,9 +1468,7 @@ local function verify_pipeline_cache(entry)
     return resources ~= nil and resources.title == true
 end
 
-local function finish_pipeline()
-    -- Lote final parcial: publica o restante antes do resumo.
-    flush_consolidation()
+local function complete_finish_pipeline()
     close_checkpoint(true)
     state.scraping = false
     if dashboard_server_running then write_dashboard_state({finished = true}) end
@@ -1356,28 +1482,37 @@ local function finish_pipeline()
     log_run_summary("finished")
 end
 
+local function finish_pipeline()
+    -- Lote final parcial: o resumo e o fechamento do checkpoint esperam as
+    -- confirmações correlacionadas do publicador.
+    settle_publication("finish", complete_finish_pipeline)
+end
+
 local function pump_pipeline()
     local pipeline = state.pipeline
-    if not pipeline or not state.scraping or state.loading then return end
+    if not pipeline or not state.scraping or state.loading or publication_busy() then return end
     local fetch_idle, generation_idle = not state.pipeline_fetch_id, #state.tasks_in_progress == 0
     if not (fetch_idle and generation_idle) and not pipeline.overlap then return end
     if fetch_idle and generation_idle and pipeline:finished() then
         if state.tasks ~= 0 then
             halt_scraping("Pipeline task accounting mismatch")
-            show_info_window("Scraping stopped", summary_text("stopped"))
             return
         end
         finish_pipeline()
         return
     end
+    -- Admissão limitada pela publicação: gerado, enfileirado e em cópia contam
+    -- juntos; bloqueada, os lotes parciais são descarregados (sem impasse).
+    local admit = not state.consolidation or state.consolidation:admit()
+    if not admit and not pipeline.overlap then return end
     -- Each phase waits for its own worker to report completion.
-    local phase, entry = pipeline:next({fetch = fetch_idle, generate = generation_idle})
+    local phase, entry = pipeline:next({fetch = fetch_idle, generate = generation_idle and admit})
     if not phase then return end
+    if phase == "generate" and state.consolidation then state.consolidation:reserve(entry.source_path) end
     state.fetch_phase = phase == "fetch"
     local include_file, err = rom_paths.create_include({entry.filename})
     if not include_file then
         halt_scraping(tostring(err))
-        show_info_window("Scraping stopped", summary_text("stopped"))
         return
     end
     state.include_files[include_file] = true
@@ -1420,6 +1555,8 @@ local function update_state(t)
         -- Consumer, o fetch já foi rebaixado se o cache não foi verificado).
         if t.outcome == "success" then
             if t.phase == "fetch" then entry.downloaded = true else entry.generated = true end
+        elseif t.phase == "generate" and state.consolidation then
+            state.consolidation:release(entry.source_path)
         end
         state.progress_dirty = true
         note_platform(entry.input_folder)
@@ -1444,7 +1581,6 @@ local function update_state(t)
         if t.category == "infrastructure" or t.category == "rate_limit" or t.category == "transient"
             or t.outcome == "cancelled" then
             halt_scraping(t.error or "Scrape stopped")
-            show_info_window("Scraping stopped", summary_text("stopped"))
             return
         end
         if t.phase == "fetch" then return end
@@ -1455,8 +1591,7 @@ local function update_state(t)
             return
         end
         state.error = t.error
-        halt_scraping(t.error)
-        show_info_window("Error", state.ledger and summary_text("stopped") or t.error)
+        halt_scraping(t.error, "Error", t.error)
         return
     end
     if state.scraping and state.pipeline and state.pipeline_fetch_id and t.kind == "phase_finished" and t.phase == "fetch"
@@ -1627,9 +1762,9 @@ local function update_state(t)
             end
 
             -- Check if finished
-            if state.scraping and state.tasks == 0 and not state.pipeline then
-                -- Lote final parcial: publica o restante antes do resumo.
-                flush_consolidation()
+            if state.scraping and state.tasks == 0 and not state.pipeline and not publication_busy() then
+                -- Lote final parcial: publica o restante e espera as confirmações.
+                settle_publication("finish", function()
                 close_checkpoint(true)
                 local grand_total = state.total
                 log.write(string.format("Finished scraping %d games. %d failed or skipped", grand_total,
@@ -1655,6 +1790,7 @@ local function update_state(t)
                 metrics:report("finished")
                 show_info_window("Finished scraping", summary_text("finished"))
                 log_run_summary("finished")
+                end)
             end
         end
     end
@@ -2485,7 +2621,6 @@ local function step_preparation(dt)
             log.write("Starting the prepared run failed: " .. tostring(err))
             if state.ledger then
                 halt_scraping(tostring(err))
-                show_info_window("Scraping stopped", summary_text("stopped"))
             else
                 if result and result.job then result.job:discard() end
                 settle_preparation("failed", err)
@@ -2497,6 +2632,13 @@ end
 function main:update(dt)
     metrics:tick()
     drain_prep_results()
+    -- A guarda do motor só cai quando nada nosso pode estar ativo: execução
+    -- encerrada e nenhum cache suspenso por término não confirmado.
+    if skyscraper.bulk_active() and not state.scraping and not prep_ctl:busy() and not cache_locks:suspended() then
+        skyscraper.end_bulk()
+    end
+    pump_publication()
+    check_publication_failure()
     if prep_ctl:busy() then step_preparation(dt) end
 
     if quit_pending then

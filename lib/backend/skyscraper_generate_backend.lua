@@ -6,9 +6,14 @@ local channels = require("lib.backend.channels")
 local utils = require("helpers.utils")
 local socket = require("socket")
 
+-- Identidade do slot (argumento da thread) e área privada do motor, se pedida.
+local slot = ...
+local Workspace = require("lib.engine_workspace")
+
 while true do
     local request = channels.SKYSCRAPER_GEN_INPUT:demand()
     if request.exit then break end
+    if request.isolate and slot then request.workspace = Workspace.slot_dir(request.isolate, slot) end
     local cancelled = false
     local function is_cancelled()
         local abort = channels.SKYSCRAPER_ABORT

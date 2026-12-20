@@ -4,6 +4,7 @@ local config = require("helpers.config")
 local utils = require("helpers.utils")
 local muos = require("helpers.muos")
 local publish = require("lib.catalogue_publish")
+local publication_job = require("lib.publication_job")
 local pprint = require("lib.pprint")
 local CacheIndex = require("lib.cache_index")
 
@@ -661,35 +662,37 @@ function artwork.consolidation_outputs(platform, game, copy_path, opts)
     return outputs
 end
 
--- Publica e verifica todas as saídas de uma ROM. Retorna o resultado por ROM:
--- {status = "consolidated" | "failed", reason, optional_missing, outputs}.
+-- Resolve (no thread da UI, só leituras pequenas) tudo o que a publicação de
+-- uma ROM precisa e devolve um descritor de dados simples: raiz do catálogo,
+-- pastas, e cada saída com origem/destino exatos e bytes opcionais. Quem copia
+-- e verifica é lib.publication_job (mesmo código no worker e no caminho
+-- síncrono). Retorna spec ou nil, resultado_de_falha.
 -- opts (opcional): media_path / metadata_files do diretório de trabalho isolado
 -- da tarefa e template_outputs; sem opts usa a saída compartilhada da plataforma.
-function artwork.copy_to_catalogue(platform, game, opts)
+function artwork.publication_spec(platform, game, opts)
     if not platform or not game or game == "" then
-        return {status = "failed", reason = "missing identity"}
+        return nil, {status = "failed", reason = "missing identity"}
     end
     opts = opts or {}
-    log.write(string.format("Copying artwork for %s: %s", platform, game))
     local _, output_path = skyscraper_config:get_paths()
     local _, catalogue_path = user_config:get_paths()
     if output_path == nil or catalogue_path == nil then
         log.write("Missing paths from config")
-        return {status = "failed", reason = "missing paths from config"}
+        return nil, {status = "failed", reason = "missing paths from config"}
     end
     output_path = utils.strip_quotes(output_path)
     local platform_str = resolve_catalogue_dir(platform)
     if not platform_str then
         log.write(string.format("Catalogue destination folder not found for platform: %s", platform))
-        return {status = "failed", reason = "catalogue folder not found for " .. platform}
+        return nil, {status = "failed", reason = "catalogue folder not found for " .. platform}
     end
 
     local pea_key = normalize_platform(platform)
     local copy_path = string.format("%s/%s", catalogue_path, platform_str)
     -- Mantém a estrutura de pastas do catálogo que o muOS espera.
+    local dirs = {}
     for _, d in ipairs({"box", "preview", "splash", "text", "grid"}) do
-        local p = string.format("%s/%s", copy_path, d)
-        if not nativefs.getInfo(p) then nativefs.createDirectory(p) end
+        dirs[#dirs + 1] = string.format("%s/%s", copy_path, d)
     end
     local resolved = {
         media_path = opts.media_path or string.format("%s/%s/media", output_path, pea_key),
@@ -704,17 +707,31 @@ function artwork.copy_to_catalogue(platform, game, opts)
     if not (resolved.template_outputs.box or resolved.template_outputs.preview or resolved.template_outputs.splash) then
         resolved.template_outputs = {box = true}
     end
+    -- Cache e saída compartilhada só são lidos aqui; os destinos ficam sob a raiz.
+    return {root = catalogue_path, dirs = dirs, outputs = artwork.consolidation_outputs(platform, game, copy_path, resolved)}
+end
 
-    local result = publish.publish_rom(artwork.consolidation_outputs(platform, game, copy_path, resolved))
-    for kind, r in pairs(result.outputs) do
+local function log_publication(platform, game, result)
+    for kind, r in pairs(result.outputs or {}) do
         if r.ok then log.write(string.format("Successfully copied %s artwork to %s", kind, r.path)) end
     end
     if result.status == "consolidated" then
         log.write(string.format("Consolidated %s: %s%s", platform, game,
-            #result.optional_missing > 0 and (" (optional missing: " .. table.concat(result.optional_missing, ", ") .. ")") or ""))
+            #(result.optional_missing or {}) > 0 and (" (optional missing: " .. table.concat(result.optional_missing, ", ") .. ")") or ""))
     else
         log.write(string.format("NOT consolidated %s: %s (%s)", platform, game, tostring(result.reason)))
     end
+end
+artwork.log_publication = log_publication
+
+-- Publica e verifica todas as saídas de uma ROM (síncrono). Retorna o resultado
+-- por ROM: {status = "consolidated" | "failed", reason, optional_missing, outputs}.
+function artwork.copy_to_catalogue(platform, game, opts)
+    log.write(string.format("Copying artwork for %s: %s", platform, tostring(game)))
+    local spec, failure = artwork.publication_spec(platform, game, opts)
+    if not spec then return failure end
+    local result = publication_job.execute(spec)
+    log_publication(platform, game, result)
     return result
 end
 

@@ -210,3 +210,32 @@ Roteiro em `tests/ui_responsiveness_trace.md`. Nenhum arquivo foi criado no apar
 - `/mnt/sdcard/scrappy-resp-bench/ckpt-a2600-consumer/` coletado (9 linhas Timing; sources_unchanged=yes).
 - `/mnt/sdcard/scrappy-resp-bench/ckpt-a2600-classic/`: Classic, mesma pasta A2600, offline, catálogo isolado; B + Resume e corte de energia. Monitor em `/tmp/resp-mon.pid` (some no corte de energia).
 - `ckpt-a2600-classic` coletado (B, corte de energia e Resume; o log fica em `.scrappy/logs/scrappy-2026-12-20-14-49.log` e `-14-52.log`).
+
+## Atualização — add-async-publication-and-isolated-workspaces (20/12/2026)
+
+Enviado e confirmado por SSH (somente cópia; nada executado ainda):
+
+| Caminho exato no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/responsiveness_bench.sh` | Script de medição (baseline × build novo) | Copiado em 20/12/2026; some no reboot |
+| `/tmp/ui_bench.sh` | Monitor de RSS/CPU e smoke Classic/Consumer | Copiado em 20/12/2026; some no reboot |
+
+Previstos (criados só quando o usuário executar os passos de `tests/async_publication_trace.md`; confirmar nomes exatos antes de qualquer limpeza):
+
+| Caminho | Finalidade |
+|---|---|
+| `/tmp/ui_metrics.lua`, `/tmp/scrappy-async.tar` | Arquivos de envio (instrumentação do baseline e build novo) |
+| `/mnt/sdcard/scrappy-resp-bench/prev-build/` | Backup de `lib`, `helpers` e `scenes` do build anterior (reversão) |
+| `/mnt/sdcard/scrappy-resp-bench/async-base-a2600/`, `async-new-a2600/`, `async-new-a2600-cancel/` | Execuções A2600 real (catálogo isolado em `<nome>/catalogue`) |
+| `/mnt/sdcard/scrappy-ui-bench/async-smoke-classic/`, `async-smoke-serial/`, `async-smoke-overlap/` | Smoke 3.3 (catálogo isolado) |
+| `/mnt/sdcard/scrappy-workspace-tests/probe-*/` | Sonda 2.3 (cópias privadas dos caches, saídas e `report.json`) |
+| `/tmp/scrappy-ws-config-*/` | Config/HOME privados da sonda (limpeza automática) |
+| `<app>/data/engine-workspaces/` | Workspaces do motor durante uma execução isolada; removido ao fim de cada processo e na inicialização |
+
+`config.ini` do app é regravado pelos `prep`: restaurar com `restore` ao terminar. Fora do escopo da limpeza: ROMs, catálogo real e instalação real (exceto os arquivos desta change, que têm backup em `prev-build`).
+- `/mnt/sdcard/scrappy-resp-bench/async-base-a2600/` (20/12/2026): baseline 1.1 coletado (MDCD/segacd, 22 ROMs, build antigo); o nome diz A2600, mas a plataforma usada foi MDCD. Monitor parado. `/mnt/sdcard/scrappy-resp-bench/prev-build/`: backup do build anterior (lib helpers scenes). `config.ini` ainda com o prep (rodar `responsiveness_bench.sh restore` com o app fechado ao fim da 3.2/3.3).
+- `/mnt/sdcard/scrappy-resp-bench/async-new-mdcd/` (20/12/2026): 3.2 build novo (MDCD/segacd), monitor em `/tmp/resp-mon.pid`. `/tmp/scrappy-async.tar`: pacote do build novo (já extraído).
+- `/mnt/sdcard/scrappy-resp-bench/async-new-mdcd-b5/` (20/12/2026): 3.2 rodada com cache quente, lote 5 (`pipelineBatchTarget = 5` no config.ini; remover/`restore` ao fim). Monitor em `/tmp/resp-mon.pid`.
+- `/mnt/sdcard/scrappy-workspace-tests/probe-ayi4sup2/` (20/12/2026): saída da sonda 2.3 (cópias privadas de cache atari2600 e segacd; ROMs reais só leitura). Pode ser apagada. `config.ini` original restaurado antes da sonda (`responsiveness_bench.sh restore`).
+- `/mnt/sdcard/scrappy-ui-bench/async-smoke-{serial,overlap,classic}/` (20/12/2026): smoke 3.3 (romPath=/mnt/sdcard/Roms, catálogo isolado em cada pasta). `config.ini` alterado por `ui_bench.sh prep`; `responsiveness_bench.sh restore`/`config.ini.orig` em `scrappy-ui-bench` ao fim (app fechado).
+- `config.ini` do app limpo em 20/12/2026 (sem cataloguePath/romPath/pipelineOverlap; consumer, lote 25). Cópia anterior em `/mnt/sdcard/scrappy-ui-bench/config.ini.pre-clean-20261220`. Os `config.ini.orig` de scrappy-ui-bench/scrappy-resp-bench são de 19/12 (lote 5/10) e não representam a config do usuário.

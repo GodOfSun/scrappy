@@ -42,6 +42,8 @@ assert(near(s.max_gap, 0.200) and s.gaps_over == 1, "maior lacuna e contagem aci
 assert(near(s.cancel_response, 0.040), "resposta ao cancelamento")
 assert(near(s.maint_checkpoint_flush, 0.015), "pior manutenção")
 assert(s.peak_kb == 900, "pico de memória")
+-- Média e p95 dos 4 intervalos (30, 20, 200 e 50 ms); o p95 cai no balde de 200 ms.
+assert(near(s.mean_gap, 0.075) and near(s.p95_gap, 0.200), "média e p95 dos intervalos")
 
 local line = m:report("cancelled")
 assert(line and line:find("^Timing: prep classic %[cancelled%]"), line)

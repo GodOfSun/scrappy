@@ -9,6 +9,9 @@ local wifi = require("helpers.wifi")
 local socket = require("socket")
 local user_config = require("helpers.config").user_config
 
+-- Identidade do slot (argumento da thread) e área privada do motor, se pedida.
+local slot = ...
+local Workspace = require("lib.engine_workspace")
 local blocked_run
 local function emit(event) channels.SKYSCRAPER_OUTPUT:push(event) end
 local function execute(request)
@@ -64,6 +67,7 @@ while true do
         for index, filename in ipairs(files) do
             local request = {}
             for k, v in pairs(input) do request[k] = v end
+            if input.isolate and slot then request.workspace = Workspace.slot_dir(input.isolate, slot) end
             request.filename = filename
             request.index, request.total_games = index, #files
             request.task_id = input.filenames and (input.include_file .. ":" .. index) or input.task_id

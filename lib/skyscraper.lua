@@ -31,6 +31,7 @@ end
 require("globals")
 local rom_paths = require("lib.rom_paths")
 local cache_lock = require("lib.cache_lock")
+local Workspace = require("lib.engine_workspace")
 
 local json = require("lib.json")
 local log = require("lib.log")
@@ -48,6 +49,10 @@ local skyscraper = {
 local cache_thread
 local gen_threads = {}  -- Pool of generation threads for true parallel artwork generation
 local gen_thread_count = 1  -- Will be updated from config
+-- Cada geração de threads recebe slots de workspace novos: um slot nunca é
+-- reutilizado enquanto o processo anterior ainda puder estar ativo.
+local thread_epoch = 0
+local workspace_base = nil  -- <WORK_DIR>/data (raiz de engine-workspaces)
 
 local function push_cache_command(command)
     if channels.SKYSCRAPER_INPUT then
@@ -63,14 +68,16 @@ end
 
 local function create_threads()
     log.write(string.format("Creating Skyscraper threads (%d generation workers)", gen_thread_count))
+    thread_epoch = thread_epoch + 1
     cache_thread = love.thread.newThread("lib/backend/skyscraper_backend.lua")
     gen_threads = {}
     for i = 1, gen_thread_count do
         gen_threads[i] = love.thread.newThread("lib/backend/skyscraper_generate_backend.lua")
     end
-    cache_thread:start()
+    -- O argumento é a identidade do slot de workspace (usada só se houver isolamento).
+    cache_thread:start(Workspace.slot_id(thread_epoch, "fetch"))
     for i = 1, #gen_threads do
-        gen_threads[i]:start()
+        gen_threads[i]:start(Workspace.slot_id(thread_epoch, "gen", i))
     end
     log.write(string.format("Skyscraper threads started (%d generation workers)", #gen_threads))
 end
@@ -152,6 +159,10 @@ function skyscraper.restart_threads()
     channels.SKYSCRAPER_OUTPUT:clear()
     channels.SKYSCRAPER_GEN_OUTPUT:clear()
 
+    -- Término confirmado de todos os filhos: os workspaces privados podem sair.
+    -- Sem confirmação eles ficam (o processo pode ainda estar ativo).
+    if all_stopped and workspace_base then Workspace.remove_all(workspace_base) end
+
     -- Create and start new threads
     create_threads()
     log.write("Skyscraper threads restarted successfully")
@@ -208,6 +219,9 @@ end
 
 function skyscraper.init(config_path, binary)
     log.write("Initializing Skyscraper")
+    workspace_base = WORK_DIR .. "/data"
+    -- Sobras de uma execução interrompida (nenhum filho nosso está ativo ainda).
+    Workspace.remove_all(workspace_base)
     skyscraper.config_path = WORK_DIR .. "/" .. config_path
     skyscraper.base_command = "env QT_QPA_PLATFORM=offscreen NO_COLOR=1 ./" .. binary
 
@@ -431,8 +445,56 @@ function skyscraper.cache_key(platform)
     return cache_lock.resolve({platform = platform, use_config = true, config = skyscraper_config})
 end
 
+-- Isolamento do HOME/XDG do motor por slot (lib.engine_workspace). Decidido por
+-- execução em begin_bulk; execuções avulsas (ferramentas, prévia) são
+-- barradas durante uma execução em lote e usam o HOME estático.
+local bulk = {active = false, isolate = false, explicit = {}}
+
+function skyscraper.begin_bulk(settings, user_setting)
+    local concurrent
+    if settings and settings.mode == "consumer" then
+        concurrent = settings.overlap == true
+    else
+        concurrent = gen_thread_count > 1
+    end
+    bulk.active, bulk.explicit = true, {}
+    bulk.isolate = workspace_base ~= nil and Workspace.wanted(user_setting, concurrent)
+    log.write(string.format("Engine bulk run: workspace isolation %s", bulk.isolate and "on" or "off"))
+    return bulk.isolate
+end
+
+function skyscraper.end_bulk()
+    bulk.active, bulk.isolate = false, false
+end
+
+-- Raiz absoluta dos workspaces privados (init usa <WORK_DIR>/data).
+function skyscraper.set_workspace_base(path) workspace_base = path end
+
+function skyscraper.bulk_active() return bulk.active end
+function skyscraper.isolation_enabled() return bulk.isolate end
+
+-- Só isola quando o cache real é explícito (chave não global): sem isso o
+-- motor usaria um cache padrão dentro do HOME privado.
+local function isolation_for(platform)
+    if not bulk.isolate then return nil end
+    local key = platform and normalize_platform(platform) or "none"
+    if bulk.explicit[key] == nil then
+        bulk.explicit[key] = skyscraper.cache_key(platform) ~= cache_lock.GLOBAL
+        if not bulk.explicit[key] then
+            log.write("Workspace isolation skipped for " .. key .. ": cache location is not explicit (serialized)")
+        end
+    end
+    return bulk.explicit[key] and workspace_base or nil
+end
+
 function skyscraper.run(command, input_folder, platform, op, game, metadata)
     local payload = metadata or {}
+    if bulk.active and not payload.run_id then
+        -- Ferramentas e prévias não tocam o motor/cache durante a execução em lote.
+        log.write("Engine request refused during a bulk run: " .. tostring(op or "generate"))
+        return false
+    end
+    if payload.run_id then payload.isolate = isolation_for(platform) end
     payload.command = skyscraper.base_command .. command
     payload.platform = platform or "none"
     payload.op = op or "generate"

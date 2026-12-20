@@ -60,6 +60,10 @@ function M.lines(c, status)
             c.cache_ready, work, c.downloaded, c.cache_hits),
         output = string.format("Generated: %d | Consolidated: %d", c.generated, c.consolidated),
     }
+    -- Cópias aguardando o publicador (enfileiradas ou em andamento).
+    if (c.publishing or 0) > 0 then
+        lines.output = lines.output .. string.format(" | Publishing: %d", c.publishing)
+    end
     local parts = {string.format("Done: %d/%d", c.completed, c.total),
         string.format("Failed: %d", c.failed), string.format("Skipped: %d", c.skipped)}
     if c.cancelled > 0 then parts[#parts + 1] = string.format("Cancelled: %d", c.cancelled) end

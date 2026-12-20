@@ -1,13 +1,22 @@
 local paths = require("lib.rom_paths")
+local Workspace = require("lib.engine_workspace")
 local M = {}
 local marker = "__SCRAPPY_CHILD_EXIT__="
 
 -- Lua 5.1/LuaJIT popen:close may not expose the child's exit status.
 -- The shell prints the status after the child returns; EOF and close are
 -- still required before interpreting that status.
-function M.command(command)
-    return "nice -n 19 " .. command .. " 2>&1; rc=$?; printf '\\n" .. marker ..
-        "%s\\n' \"$rc\"; exit \"$rc\""
+-- workspace (opcional): diretório privado do slot (lib.engine_workspace); o
+-- motor roda com HOME/XDG privados e o diretório só é removido depois que o
+-- filho terminou.
+function M.command(command, workspace)
+    local finish = "printf '\\n" .. marker .. "%s\\n' \"$rc\"; exit \"$rc\""
+    if workspace then
+        assert(type(workspace) == "string" and workspace:find("/" .. Workspace.DIR_NAME .. "/", 1, true),
+            "Invalid engine workspace")
+        return Workspace.command(command, workspace, finish)
+    end
+    return "nice -n 19 " .. command .. " 2>&1; rc=$?; " .. finish
 end
 
 local function provider_auth(message)
@@ -59,6 +68,11 @@ end
 function M.observe(result, line, title, err, skipped, kind)
     local code = line:match("^" .. marker .. "(%d+)$")
     if code then result.exit_code = tonumber(code); return true end
+    if line == Workspace.FAIL_MARKER then
+        -- Isolamento indisponível: falha fechada, o motor não foi executado.
+        result.error, result.category = "Engine workspace isolation unavailable", "infrastructure"
+        return true
+    end
     if not err and kind ~= "game" then
         local lower = line:lower()
         if provider_auth(lower) or rate_limited(lower) then err = line end
@@ -151,7 +165,7 @@ function M.execute(request, phase, parser, strip, progress, cancelled)
     if root and nativefs and not nativefs.getInfo(root) then
         return {outcome = "failed", category = "infrastructure", error = "ROM storage unavailable: " .. root}
     end
-    local output = io.popen(M.command(request.command))
+    local output = io.popen(M.command(request.command, request.workspace))
     if not output then return {outcome = "failed", category = "infrastructure", error = "Failed to run Skyscraper"} end
     local aborted = false
     for raw in output:lines() do

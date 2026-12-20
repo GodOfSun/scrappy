@@ -9,7 +9,11 @@ local channels = {
     SKYSCRAPER_ABORT = love.thread.getChannel("skyscraper_abort"),
     -- Worker de E/S da preparação (lib/backend/prep_backend.lua)
     PREP_REQUEST = love.thread.getChannel("prep_request"),
-    PREP_RESULT = love.thread.getChannel("prep_result")
+    PREP_RESULT = love.thread.getChannel("prep_result"),
+    -- Publicador único de artes no catálogo (lib/backend/publication_backend.lua)
+    PUBLICATION_REQUEST = love.thread.getChannel("publication_request"),
+    PUBLICATION_RESULT = love.thread.getChannel("publication_result"),
+    PUBLICATION_ABORT = love.thread.getChannel("publication_abort")
 }
 
 return channels

@@ -9,7 +9,7 @@ local M = {}
 M.SCHEMA = 2
 
 local COUNT_KEYS = {"total", "cache_ready", "downloaded", "cache_hits", "generated", "consolidated",
-    "resumed", "completed", "failed", "skipped", "cancelled", "pending"}
+    "resumed", "completed", "failed", "skipped", "cancelled", "pending", "publishing"}
 M.COUNT_KEYS = COUNT_KEYS
 
 local STATUSES = {idle = true, preparing = true, running = true, stopping = true, finished = true, cancelled = true, stopped = true}

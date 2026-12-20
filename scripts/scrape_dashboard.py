@@ -904,6 +904,7 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
                 phaseSubDetail.textContent = 'Cache-ready ' + (c.cache_ready || 0)
                     + ' (' + (c.downloaded || 0) + ' downloaded, ' + (c.cache_hits || 0) + ' cached)'
                     + ' | Generated ' + (c.generated || 0) + ' | Consolidated ' + (c.consolidated || 0)
+                    + ((c.publishing || 0) > 0 ? ' | Publishing ' + c.publishing : '')
                     + ((c.resumed || 0) > 0 ? ' | Resumed ' + c.resumed : '');
                 statPhase.textContent = d.mode === 'consumer' ? 'Consumer' : 'Classic';
                 statPhase.title = 'Scraping mode';
@@ -1073,7 +1074,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
 
 COUNT_KEYS = ("total", "cache_ready", "downloaded", "cache_hits", "generated", "consolidated",
-              "resumed", "completed", "failed", "skipped", "cancelled", "pending")
+              "resumed", "completed", "failed", "skipped", "cancelled", "pending", "publishing")
 STATUSES = ("idle", "preparing", "running", "stopping", "finished", "cancelled", "stopped")
 # Only these fields reach the browser; anything else in the state file
 # (configuration, credentials, future internals) is dropped.
