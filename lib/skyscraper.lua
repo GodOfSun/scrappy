@@ -195,6 +195,17 @@ local function get_default_module_for(platform)
     return "screenscraper"
 end
 
+-- Stable, non-secret routing identity for checkpoint compatibility.
+function skyscraper.provider_profile()
+    local routes = {"selected=" .. tostring(skyscraper.module or ""),
+        "default=" .. get_default_module_for("psp"), "ports=" .. get_default_module_for("ports")}
+    for platform in pairs(skyscraper.peas_json) do
+        routes[#routes + 1] = platform .. "=" .. get_default_module_for(platform)
+    end
+    table.sort(routes)
+    return table.concat(routes, ";")
+end
+
 function skyscraper.init(config_path, binary)
     log.write("Initializing Skyscraper")
     skyscraper.config_path = WORK_DIR .. "/" .. config_path
@@ -493,11 +504,12 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
     end
     append_enabled_media_flags(flags)
 
+    local provider = get_default_module_for(platform)
     local command = generate_command({
         platform = platform,
         input = rom_path,
         fetch = true,
-        module = get_default_module_for(platform),
+        module = provider,
         flags = flags,
         start_at = start_at,
         -- Known single-ROM tasks use literal positional arguments in the worker.
@@ -506,7 +518,8 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
         refresh = refresh
     })
     skyscraper.run(command, input_folder, platform, "update", nil, {
-        rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id
+        rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id,
+        provider = provider
     })
 end
 

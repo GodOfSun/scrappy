@@ -140,3 +140,26 @@ e 7 executados; instalação restaurada (`config.ini: OK`). Nenhuma limpeza foi 
 | `.scrappy/data/checkpoints/scrape-job.{0,1}` (+ `.tmp`, `.previous`, `.corrupt-*`) | Journal do job; sem credenciais | Criado: slots 0 e 1 (geração 19 concluída); a versão restaurada não o lê; remover na limpeza |
 | `<gameListFolder>/.scrappy-work/` | Diretórios de trabalho | `data/output/.scrappy-work/run-1/` existe; a versão restaurada não limpa: remover na limpeza |
 | Instalação real `.scrappy/{lib,helpers,scenes,config.ini}` | Substituída temporariamente | Restaurada no passo 7 (`RESTAURADO`) |
+
+## Multi-provider compatibility — planned, not yet executed (19/12/2026)
+
+| Path on RG35XX | Purpose | Status |
+|---|---|---|
+| `/tmp/scrappy-provider-test.tar` | Source/test package, no credentials | Planned transfer |
+| `/tmp/scrappy-provider-test/` | Isolated Lua tests and probe | Planned extraction |
+| `/mnt/sdcard/scrappy-provider-tests/<provider>-*/` | Cold/warm/offline test cache, PNGs and redacted report; separate modes | Planned; record exact path after execution |
+| `/tmp/scrappy-provider-config-*/` | Private HOME/config; may contain live provider credentials | Temporary, auto-cleanup expected; never copy or reveal contents |
+
+Do not test concurrently with the live scrape. No device files created or removed yet.
+
+### First IGDB run (reported 19/12/2026)
+
+- `/tmp/scrappy-provider-test.tar` and `/tmp/scrappy-provider-test/`: transfer and extraction confirmed; four Lua regression suites and two syntax checks passed.
+- `/mnt/sdcard/scrappy-provider-tests/igdb-3au9inzo/`: Classic exited 1 before reporting scenarios. IGDB cover and screenshot cache entries exist; original cache and ROM metadata are unchanged. A missing `normalize_platform` stub in the probe explains the failure after cache creation. Preserve the directory until validation concludes.
+- `/mnt/sdcard/scrappy-provider-tests/igdb-o36qe_wk/`: corrected probe passed all cold/warm/offline cases, both modes, 12/12 generated PNGs; source cache and ROM metadata unchanged. Preserve `report.json` until the change is archived.
+- `/mnt/sdcard/scrappy-provider-tests/thegamesdb-c4v13fy6/`: TheGamesDB passed all cold/warm/offline cases in both modes, 12/12 generated PNGs, cache and ROM metadata unchanged. Preserve `report.json` until the change is archived.
+- `/mnt/sdcard/scrappy-provider-tests/screenscraper-lqa10i2v/`: ScreenScraper passed all cold/warm/offline cases in both modes, 12/12 generated PNGs, source cache and ROM metadata unchanged.
+- `/tmp/scrappy-provider-test/scripts/provider_recovery_probe.py`: planned transfer of final offline publication/recovery harness.
+- `/mnt/sdcard/scrappy-provider-tests/recovery-*/`: planned isolated catalogue, inputs, persistent journal, generated Lua harness and report; register exact path after test.
+- `/mnt/sdcard/scrappy-provider-tests/recovery-dx7sw5a1/`: final recovery probe executed successfully, 36 consolidated PNGs, persistent journal and all safety checks passed. Preserve `report.json` until archive; original caches, ROM metadata and generated PNGs unchanged.
+- `/tmp/scrappy-provider-test/scripts/provider_recovery_probe.py`: transfer and execution confirmed by the reported successful probe. No cleanup performed.

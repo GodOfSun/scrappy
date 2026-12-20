@@ -10,16 +10,39 @@ function M.command(command)
         "%s\\n' \"$rc\"; exit \"$rc\""
 end
 
+local function provider_auth(message)
+    local s = message:lower()
+    for _, pattern in ipairs({"unauthorized", "unauthorised", "forbidden", "authentication failed",
+        "authorization failed", "invalid credentials", "missing credentials", "invalid api key",
+        "invalid client", "invalid token", "access denied"}) do
+        if s:find(pattern, 1, true) then return true end
+    end
+    return s:match("status%s*[:=]?%s*40[13]%f[%D]") or s:match("http%s+40[13]%f[%D]")
+end
+
+local function sensitive_line(message)
+    local s = message:lower()
+    for _, pattern in ipairs({"usercreds", "client_secret", "client-secret", "client secret", "access_token",
+        "access token", "authorization:", "bearer ", "api_key", "apikey", "api key", "password"}) do
+        if s:find(pattern, 1, true) then return true end
+    end
+end
+
+local function rate_limited(s)
+    return s:match("status%s*[:=]?%s*429%f[%D]") or s:match("http%s+429%f[%D]")
+        or s:find("maxrequests", 1, true) or s:find("maxthreadsreached", 1, true)
+        or s:find("rate limit", 1, true) or s:find("api closed", 1, true)
+end
+
 function M.classify(message)
     local s = (message or ""):lower()
+    if rate_limited(s) then return "rate_limit" end
     if s:find("input/output error", 1, true) or s:find("read-only file system", 1, true)
         or s:find("no space left", 1, true) or s:find("permission denied", 1, true)
         or s:find("couldn't create cache", 1, true) or s:find("exec format", 1, true)
         or s:find("couldn't read artwork", 1, true) or s:find("qt.qpa.plugin", 1, true)
         or s:find("storage unavailable", 1, true) then return "infrastructure" end
-    if s:find("429", 1, true) or s:find("maxrequests", 1, true)
-        or s:find("maxthreadsreached", 1, true) or s:find("rate limit", 1, true)
-        or s:find("api closed", 1, true) then return "rate_limit" end
+    if provider_auth(s) then return "infrastructure" end
     if s:find("network", 1, true) or s:find("invalid / empty json", 1, true)
         or s:find("invalid/empty json", 1, true) or s:find("timed out", 1, true)
         or s:find("connection", 1, true) or s:find("server response status 5", 1, true) then return "transient" end
@@ -36,8 +59,9 @@ end
 function M.observe(result, line, title, err, skipped, kind)
     local code = line:match("^" .. marker .. "(%d+)$")
     if code then result.exit_code = tonumber(code); return true end
-    if not err then
+    if not err and kind ~= "game" then
         local lower = line:lower()
+        if provider_auth(lower) or rate_limited(lower) then err = line end
         for _, pattern in ipairs({"input/output error", "read-only file system", "no space left",
             "permission denied", "connection timed out", "connection refused", "network disconnected",
             "server response status", "rate limit exceeded", "no entries to scrape"}) do
@@ -46,9 +70,14 @@ function M.observe(result, line, title, err, skipped, kind)
     end
     if err then
         local category = M.classify(err)
+        local auth = provider_auth(err) and category ~= "rate_limit"
         if not result.error or category == "rate_limit"
-            or (category == "infrastructure" and not err:find("Cannot continue!", 1, true)) then
-            result.error, result.category = err, category
+            or (result.category ~= "rate_limit" and not result.provider_auth and
+                (auth or (category == "infrastructure" and not err:find("Cannot continue!", 1, true)))) then
+            local safe = category == "rate_limit" and "Provider rate limit reached" or
+                (auth and "Provider authentication or authorization failed; check configured credentials") or
+                (sensitive_line(err) and "Provider error (credential details redacted)") or err
+            result.error, result.category, result.provider_auth = safe, category, auth
         end
     end
     if kind == "game" and title then
@@ -71,7 +100,7 @@ function M.finish(result, closed, cancelled)
     if result.error then return "failed", result.category, result.error end
     if not closed or result.exit_code == nil then return "failed", "infrastructure", "Child exit status unavailable" end
     if result.exit_code ~= 0 then
-        local category = result.exit_code >= 126 and "infrastructure" or "rom"
+        local category = result.skipped and result.exit_code < 126 and "rom" or "infrastructure"
         return "failed", category, "Child exited with status " .. result.exit_code
     end
     if result.skipped then return "skipped", "rom", "ROM not found or skipped" end
@@ -88,7 +117,7 @@ function M.event(request, phase, outcome, category, error, title)
         source_path = request.source_path, filename = request.filename,
         phase = phase, outcome = outcome, category = category, error = error,
         title = title or request.filename or request.game, platform = request.platform,
-        input_folder = request.input_folder, success = outcome == "success"}
+        input_folder = request.input_folder, provider = request.provider, success = outcome == "success"}
 end
 
 function M.matches(event, run_id, task, phase)
@@ -132,7 +161,10 @@ function M.execute(request, phase, parser, strip, progress, cancelled)
         if request.source_path and paths.is_path_rejection(line) then
             err = paths.describe_rejection(request.source_path, line)
         end
-        if not M.observe(result, line, title, err, skipped, kind) then progress(line) end
+        if not M.observe(result, line, title, err, skipped, kind) then
+            if provider_auth(line) or sensitive_line(line) then progress("[provider detail redacted]")
+            else progress(line) end
+        end
     end
     local ok, closed = pcall(output.close, output)
     local outcome, category, error = M.finish(result, ok and (closed or (result.exit_code and result.exit_code ~= 0)),

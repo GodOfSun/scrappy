@@ -33,6 +33,18 @@ assert(O.classify("Input/output error") == "infrastructure")
 assert(O.classify("No space left on device") == "infrastructure")
 local _, category = result({"Server response status 429", "Cannot continue!", "__SCRAPPY_CHILD_EXIT__=1"})
 assert(category == "rate_limit")
+for _, line in ipairs({"HTTP 401 unauthorized: access_token=fixture-secret", "HTTP 403 Forbidden",
+    "Invalid credentials: fixture-secret", "Missing credentials", "Server response status 401"}) do
+    local outcome, cat, err = result({line, "Cannot continue!", "__SCRAPPY_CHILD_EXIT__=1"}, "fetch")
+    assert(outcome == "failed" and cat == "infrastructure" and err:find("authentication", 1, true))
+    assert(not err:find("fixture-secret", 1, true))
+end
+local _, limited, limit_error = result({"HTTP 403 Forbidden: rate limit exceeded", "HTTP 401 unauthorized", "__SCRAPPY_CHILD_EXIT__=1"}, "fetch")
+assert(limited == "rate_limit" and limit_error == "Provider rate limit reached")
+local _, bare_limit = result({"HTTP 429 Too Many Requests", "__SCRAPPY_CHILD_EXIT__=1"}, "fetch")
+assert(bare_limit == "rate_limit")
+local _, unknown_category = result({"Unrecognized provider error", "__SCRAPPY_CHILD_EXIT__=1"}, "fetch")
+assert(unknown_category == "infrastructure")
 local attempts, delays = 0, {}
 local retry = O.retry(function()
     attempts = attempts + 1

@@ -396,7 +396,8 @@ local function output_profile()
         outputs = get_required_output_types_for_current_template(),
         videos = artwork.is_videos_enabled() and artwork.get_video_target() or false,
         manuals = artwork.is_manuals_enabled(),
-        catalogue = catalogue_path or "", output = output_path or ""})
+        catalogue = catalogue_path or "", output = output_path or "",
+        provider_routes = skyscraper.provider_profile()})
 end
 
 local function checkpoint_journal()

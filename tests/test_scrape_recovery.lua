@@ -18,7 +18,14 @@ end
 local PNG = "\137PNG\r\n\26\n" .. string.rep("x", 64)
 local ROM_A, ROM_B = "/roms/psp/a b [x].iso", "/roms/psp/b.iso"
 local ATTR = {size = 100, modtime = 50}
-local profile = Resume.fingerprint({template = "box2d", outputs = {box = true}, catalogue = "/cat"})
+local legacy = Resume.fingerprint({template = "box2d", outputs = {box = true}, catalogue = "/cat"})
+local profile = Resume.fingerprint({template = "box2d", outputs = {box = true}, catalogue = "/cat", provider_routes = "selected=igdb;ports=igdb"})
+local changed_provider = Resume.fingerprint({template = "box2d", outputs = {box = true}, catalogue = "/cat", provider_routes = "selected=thegamesdb;ports=thegamesdb"})
+local changed_route = Resume.fingerprint({template = "box2d", outputs = {box = true}, catalogue = "/cat", provider_routes = "selected=igdb;ports=thegamesdb"})
+for _, old in ipairs({legacy, changed_provider, changed_route}) do
+    assert(Resume.decide({profile = old, finished = false}, nil, profile).action == "decision")
+end
+assert(Resume.decide({profile = profile, finished = false}, nil, profile).action == "resume")
 
 local function open(fs, opts)
     local journal = Journal.new("ckpt/job", fs)
