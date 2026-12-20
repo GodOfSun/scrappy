@@ -6,7 +6,10 @@ local channels = {
     SKYSCRAPER_GAME_QUEUE = love.thread.getChannel("skyscraper_midleware"),
     SKYSCRAPER_GEN_OUTPUT = love.thread.getChannel("skyscraper_generate_output"),
     TASK_OUTPUT = love.thread.getChannel("task_output"),
-    SKYSCRAPER_ABORT = love.thread.getChannel("skyscraper_abort")
+    SKYSCRAPER_ABORT = love.thread.getChannel("skyscraper_abort"),
+    -- Worker de E/S da preparação (lib/backend/prep_backend.lua)
+    PREP_REQUEST = love.thread.getChannel("prep_request"),
+    PREP_RESULT = love.thread.getChannel("prep_result")
 }
 
 return channels

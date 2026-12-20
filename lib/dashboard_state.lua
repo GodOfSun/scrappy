@@ -12,7 +12,7 @@ local COUNT_KEYS = {"total", "cache_ready", "downloaded", "cache_hits", "generat
     "resumed", "completed", "failed", "skipped", "cancelled", "pending"}
 M.COUNT_KEYS = COUNT_KEYS
 
-local STATUSES = {idle = true, running = true, stopping = true, finished = true, cancelled = true, stopped = true}
+local STATUSES = {idle = true, preparing = true, running = true, stopping = true, finished = true, cancelled = true, stopped = true}
 local MODES = {classic = true, consumer = true}
 
 local function escape(s)

@@ -78,6 +78,16 @@ class NormalizeStateTest(unittest.TestCase):
         self.assertEqual(state["failed"], [])
         self.assertNotIn("recovery", state)
 
+    def test_preparing_has_no_final_total(self):
+        state = dashboard.normalize_state({"schema": 2, "scraping": True, "status": "preparing",
+                                           "phase": "preparing", "platform": "Preparing: Loading cache",
+                                           "game": "Discovered: 0 entries (total not known yet)"})
+        self.assertEqual(state["status"], "preparing")
+        self.assertTrue(state["scraping"])
+        self.assertNotIn("finished", state)
+        self.assertEqual(state["counts"]["total"], 0)
+        self.assertIn("not known", state["game"])
+
     def test_empty_or_garbage(self):
         self.assertEqual(dashboard.normalize_state(None)["status"], "idle")
         self.assertEqual(dashboard.normalize_state([])["counts"]["total"], 0)

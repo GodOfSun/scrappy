@@ -908,6 +908,11 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
                 statPhase.textContent = d.mode === 'consumer' ? 'Consumer' : 'Classic';
                 statPhase.title = 'Scraping mode';
             }
+            if (status === 'preparing') {
+                // Preparing: phase and discovered count only; the final total is not known yet.
+                phaseTitle.textContent = 'Preparing...';
+                phaseDetail.textContent = (d.platform || '') + (d.game ? ' | ' + d.game : '');
+            }
             if (status === 'stopping') {
                 phaseTitle.textContent = 'Stopping safely...';
                 phaseDetail.textContent = 'Waiting for the engine to stop; this run will not be marked complete.';
@@ -921,6 +926,9 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
             document.getElementById('progressRing').style.strokeDashoffset = offset;
             document.getElementById('ringPct').textContent = pct;
             document.getElementById('progressBar').style.width = pct + '%';
+            if (status === 'preparing') {
+                document.getElementById('ringPct').textContent = '--';
+            }
 
             // Stats: Done = verified in catalogue (v2); failures counted once.
             document.getElementById('statTotal').textContent = d.legacy ? (d.gen_total || 0) : (c.total || 0);
@@ -1062,7 +1070,7 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
 COUNT_KEYS = ("total", "cache_ready", "downloaded", "cache_hits", "generated", "consolidated",
               "resumed", "completed", "failed", "skipped", "cancelled", "pending")
-STATUSES = ("idle", "running", "stopping", "finished", "cancelled", "stopped")
+STATUSES = ("idle", "preparing", "running", "stopping", "finished", "cancelled", "stopped")
 # Only these fields reach the browser; anything else in the state file
 # (configuration, credentials, future internals) is dropped.
 STRING_FIELDS = ("phase", "platform", "game", "source", "fetch_progress", "eta", "elapsed", "theme", "accent")

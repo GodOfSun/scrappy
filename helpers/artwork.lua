@@ -5,6 +5,7 @@ local utils = require("helpers.utils")
 local muos = require("helpers.muos")
 local publish = require("lib.catalogue_publish")
 local pprint = require("lib.pprint")
+local CacheIndex = require("lib.cache_index")
 
 local artwork = {
     cached_game_ids = {},
@@ -144,28 +145,7 @@ function artwork.override_igdb_cover_in_cache(platform, game)
     return run_igdb_regional_cover_override(platform, game, newest_path)
 end
 
-local function xml_decode(s)
-    if not s then return s end
-    local entities = {
-        amp = "&",
-        quot = "\"",
-        apos = "'",
-        lt = "<",
-        gt = ">"
-    }
-    s = s:gsub("&(%a+);", function(entity)
-        return entities[entity] or ("&" .. entity .. ";")
-    end)
-    s = s:gsub("&#(%d+);", function(n)
-        local status, char = pcall(string.char, tonumber(n))
-        return status and char or ("&#" .. n .. ";")
-    end)
-    s = s:gsub("&#x(%x+);", function(h)
-        local status, char = pcall(string.char, tonumber(h, 16))
-        return status and char or ("&#x" .. h .. ";")
-    end)
-    return s
-end
+local xml_decode = CacheIndex.xml_decode
 
 -- Normalize internal distinctions to Skyscraper/peas output folder keys
 local function normalize_platform(platform)
@@ -740,9 +720,6 @@ end
 
 
 function artwork.process_cached_by_platform(platform, cache_folder)
-    local quick_id_entries, exact_entries = {}, {}
-    local cached_games = {}
-
     if not cache_folder then
         cache_folder = skyscraper_config:read("main", "cacheFolder")
         if not cache_folder or cache_folder == "\"\"" then
@@ -760,63 +737,31 @@ function artwork.process_cached_by_platform(platform, cache_folder)
         return
     end
 
-    -- Parse quickid for ROM identifiers
-    local lines = utils.split(quickid, "\n")
-    for _, line in ipairs(lines) do
-        if line:find("<quickid%s") then
-            local filepath = line:match('filepath="([^"]+)"')
-            if filepath then
-                local filename = filepath:match("([^/]+)$")
-                local id = line:match('id="([^"]+)"')
-                if id then
-                    id = xml_decode(id)
-                    -- Store by full filepath if available
-                    local exact = xml_decode(filepath)
-                    if exact:sub(1, 1) == "/" then exact_entries[exact] = id end
-                    filepath = exact:lower()
-                    quick_id_entries[filepath] = id
-                    -- Also store by filename as a fallback for simple lookups
-                    if filename then
-                        filename = xml_decode(filename):lower()
-                        quick_id_entries[filename] = id
-                    end
-                end
-            end
-        end
-    end
-
-    -- Parse db for resource matching
-    local lines = utils.split(db, "\n")
-    for _, line in ipairs(lines) do
-        if line:find("<resource%s") then
-            local id = line:match('id="([^"]+)"')
-            local res_type = line:match('type="([^"]+)"')
-            if id and res_type then
-                id = xml_decode(id)
-                res_type = xml_decode(res_type)
-                if not cached_games[id] then
-                    cached_games[id] = {}
-                end
-                cached_games[id][res_type] = true
-            end
-        end
-    end
-
-    -- Keep entries even if no resources found
-    for filename, id in pairs(quick_id_entries) do
-        -- Store the resource types for this game filename; fallback to empty table if no resources
-        quick_id_entries[filename] = cached_games[id] or {}
-    end
-
+    local quick_id_entries, exact_entries = CacheIndex.parse(quickid, db)
 
     -- Save entries globally with lowercase platform id
     local pea_key = normalize_platform(platform):lower() -- Normalize and lowercase platform key
     log.write(string.format("PLATFORM %s: Loaded %d cache entries (Pea key: %s)", platform, utils.table_length(quick_id_entries), pea_key))
     artwork.cached_game_ids[pea_key] = quick_id_entries
-    for source, id in pairs(exact_entries) do exact_entries[source] = cached_games[id] or {} end
     artwork.cached_source_ids[pea_key] = exact_entries
     log.write(string.format("Cached %d game entries for platform '%s'", utils.table_length(quick_id_entries), platform))
     return exact_entries
+end
+
+-- Releitura pontual do cache real de uma fonte (verificação pós-fetch do
+-- Consumer): mesmo resultado de process_cached_by_platform(platform)[source],
+-- sem reconstruir o índice inteiro a cada ROM. nil = fonte fora do cache.
+function artwork.cached_resources_for(platform, source)
+    local cache_folder = skyscraper_config:read("main", "cacheFolder")
+    if not cache_folder or cache_folder == "\"\"" then return nil end
+    cache_folder = utils.strip_quotes(cache_folder)
+    local quickid = nativefs.read(string.format("%s/%s/quickid.xml", cache_folder, platform))
+    local db = nativefs.read(string.format("%s/%s/db.xml", cache_folder, platform))
+    if not quickid or not db then
+        log.write("Missing quickid.xml or db.xml for " .. platform)
+        return nil
+    end
+    return CacheIndex.lookup(quickid, db, source)
 end
 
 function artwork.process_cached_data()

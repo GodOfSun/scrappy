@@ -252,6 +252,42 @@ local Resume = require("lib.scrape_resume")
 local ScrapeSettings = require("lib.scrape_settings")
 local Progress = require("lib.scrape_progress")
 local DashboardState = require("lib.dashboard_state")
+local Prep = require("lib.scrape_prep")
+local Metrics = require("lib.ui_metrics")
+
+-- Medições opcionais (timingDiagnostics=1 ou SCRAPPY_TIMING=1); grep "Timing:".
+local metrics = Metrics.new({clock = love.timer.getTime, write = function(line) log.write(line) end})
+-- A opção é relida a cada execução (o config pode mudar em Settings).
+local function metrics_begin(label)
+    metrics.enabled = Metrics.enabled_from(function(key) return user_config:read("main", key) end, os.getenv)
+    metrics:start(label)
+end
+
+-- Worker de E/S da preparação: leituras grandes, rm do diretório de trabalho
+-- e probe de IP saem do update. Sem worker, a preparação executa direto.
+local prep_worker = nil
+local function prep_send(request)
+    if not prep_worker then
+        local ok, thread = pcall(love.thread.newThread, "lib/backend/prep_backend.lua")
+        if not ok or not thread then
+            log.write("Preparation worker unavailable: " .. tostring(thread))
+            return false
+        end
+        prep_worker = thread
+        prep_worker:start()
+    end
+    channels.PREP_REQUEST:push(request)
+    return true
+end
+
+-- Dono único do ciclo de vida da preparação (idle/preparing/stopping).
+local prep_ctl = Prep.controller({clock = love.timer.getTime, budget = Prep.DEFAULT_BUDGET,
+    send = prep_send,
+    metrics = metrics})
+-- Job de checkpoint aberto pela preparação em curso (descartado se ela não
+-- chegar ao fim).
+local prep_job = nil
+local prep_stop_frames = 0
 -- Popup de recuperação pendente (Resume.prompt) antes de iniciar o scraping.
 local recovery_prompt = nil
 local recovery_fade = 0
@@ -266,7 +302,7 @@ end
 -- Contadores por fase na janela de scraping (fonte: ledger + consolidação).
 local function refresh_progress_ui()
     if not scraping_window or not state.ledger then return end
-    local c = progress_counts()
+    local c = metrics:measure("progress_counts", progress_counts)
     local lines = Progress.lines(c, state.stopping and "stopping" or nil)
     local ui_cache, ui_output = scraping_window ^ "fetch_progress", scraping_window ^ "progress"
     local ui_outcome = scraping_window ^ "outcome"
@@ -372,7 +408,7 @@ end
 -- o progresso não verificado é agrupado por intervalo.
 local function checkpoint_flush(force)
     if not state.checkpoint then return end
-    local ok, err = state.checkpoint:flush(force)
+    local ok, err = metrics:measure("checkpoint_flush", state.checkpoint.flush, state.checkpoint, force)
     if not ok then log.write("Checkpoint write failed: " .. tostring(err)) end
 end
 
@@ -383,7 +419,7 @@ end
 -- finished = true só no fim normal; parada/cancelamento deixa o job retomável.
 local function close_checkpoint(finished)
     if not state.checkpoint then return end
-    local ok, err = state.checkpoint:close(finished)
+    local ok, err = metrics:measure("checkpoint_close", state.checkpoint.close, state.checkpoint, finished)
     if not ok then log.write("Checkpoint write failed: " .. tostring(err)) end
     state.checkpoint = nil
 end
@@ -419,14 +455,14 @@ local function peek_recovery()
 end
 
 -- choice (do popup de recuperação): "resume" | "fresh" | "restart" | nil.
-local function open_checkpoint(choice)
-    close_checkpoint(false)
-    state.resumed_count = 0
+-- Só abre o job em memória (nada é gravado); quem chama o instala em
+-- state.checkpoint quando o plano fica pronto ou o descarta (Job:discard).
+local function open_checkpoint(choice, settings)
     local journal = checkpoint_journal()
     local loaded, warning = journal:load()
     local profile = output_profile()
     local decision = Resume.decide(loaded, warning, profile,
-        {resume = not state.settings or state.settings.resume})
+        {resume = not settings or settings.resume})
     if decision.reason then log.write("Checkpoint: " .. decision.reason) end
     if decision.action == "decision" then
         -- Nunca uma retomada sem qualificação: re-planeja do zero (nada é
@@ -442,7 +478,6 @@ local function open_checkpoint(choice)
         return nil, err
     end
     log.write(string.format("Checkpoint job %s (%s)", job.data.job_id, job.action))
-    state.recovery = {action = job.action, resumed = 0}
     return job
 end
 
@@ -469,26 +504,44 @@ local function new_consolidation(target)
     end)
 end
 
--- Descarrega lotes parciais de plataformas sem trabalho restante.
-local function flush_idle_platforms()
+-- Descarrega lotes parciais de plataformas sem trabalho restante. Uma única
+-- passada pelo ledger (antes: uma por plataforma com lote pendente, a cada
+-- evento), parando assim que todas as candidatas se mostram ocupadas.
+local function flush_idle_platforms_now()
     local consolidation = state.consolidation
     if not consolidation or not state.ledger then return end
+    local idle, candidates = {}, 0
     for _, platform in ipairs(consolidation.order) do
-        if consolidation:pending_count(platform) > 0 then
-            local busy = false
-            for _, entry in pairs(state.ledger.entries) do
-                if entry.platform == platform and not entry.outcome then busy = true; break end
+        if not idle[platform] and consolidation:pending_count(platform) > 0 then
+            idle[platform] = true
+            candidates = candidates + 1
+        end
+    end
+    if candidates > 0 then
+        for _, entry in pairs(state.ledger.entries) do
+            if not entry.outcome and idle[entry.platform] then
+                idle[entry.platform] = nil
+                candidates = candidates - 1
+                if candidates == 0 then break end
             end
-            if not busy then consolidation:flush(platform) end
+        end
+        for _, platform in ipairs(consolidation.order) do
+            if idle[platform] then idle[platform] = nil; consolidation:flush(platform) end
         end
     end
     checkpoint_flush()
 end
 
+local function flush_idle_platforms()
+    return metrics:measure("flush_idle_platforms", flush_idle_platforms_now)
+end
+
 local function flush_consolidation()
-    if state.consolidation then state.consolidation:flush() end
-    checkpoint_flush()
-    release_consolidated_work()
+    metrics:measure("flush_consolidation", function()
+        if state.consolidation then state.consolidation:flush() end
+        checkpoint_flush()
+        release_consolidated_work()
+    end)
 end
 
 local function resolve_preview_output(preferred_type)
@@ -580,7 +633,8 @@ local function update_preview(direction)
     scheduled_template_index = current_template
 end
 
-local function get_missing_media_types(dest_platform, game_title)
+-- required: tipos exigidos pelo template (opcional; a preparação lê uma vez).
+local function get_missing_media_types(dest_platform, game_title, required)
     local result = {
         box = false,
         preview = false,
@@ -591,11 +645,11 @@ local function get_missing_media_types(dest_platform, game_title)
     end
     local _, catalogue_path = user_config:get_paths()
     if not catalogue_path or catalogue_path == "" then
-        return get_required_output_types_for_current_template()
+        return required or get_required_output_types_for_current_template()
     end
     local platform_str = muos.platforms[dest_platform] or dest_platform
     local base = string.format("%s/%s", catalogue_path, platform_str)
-    local required = get_required_output_types_for_current_template()
+    required = required or get_required_output_types_for_current_template()
 
     if required.box and not artwork.is_catalogue_media_present(base, "box", game_title, "png") then
         result.box = true
@@ -660,10 +714,209 @@ local function cache_key_for(platform)
     return key
 end
 
--- Main function to scrape selected platforms
-local function scrape_platforms(recovery_choice)
+-- Definida mais abaixo (helpers do dashboard).
+local write_dashboard_state
+
+-- Janela durante a preparação: fase e contagem descoberta, nunca um total
+-- final ou percentual ainda não verificados.
+local function refresh_prep_ui()
+    if not scraping_window then return end
+    local lines = Prep.lines(prep_ctl, prep_ctl.state == "stopping")
+    local ui_cache, ui_output = scraping_window ^ "fetch_progress", scraping_window ^ "progress"
+    local ui_outcome = scraping_window ^ "outcome"
+    if ui_cache then ui_cache.text = lines.cache end
+    if ui_output then ui_output.text = lines.output end
+    if ui_outcome then ui_outcome.text = lines.outcome end
+    local bar = scraping_window ^ "progress_bar"
+    if bar then bar:setProgress(0) end
+    local ui_eta_label = scraping_window ^ "eta_label"
+    if ui_eta_label and state.prep_started_at then
+        ui_eta_label.text = string.format("Phase: Preparing  |  Elapsed: %s",
+            format_time(love.timer.getTime() - state.prep_started_at))
+    end
+end
+
+-- Corpo da preparação (roda dentro da corrotina do prep_ctl). Monta tudo em
+-- objetos locais; nada chega ao ledger/pipeline instalados nem ao motor.
+local function prepare_run(ctl, run)
+    ctl:set_phase("checkpoint")
+    prep_job = open_checkpoint(run.choice, run.settings)
+    ctl:tick()
+
+    -- Cache do Skyscraper: leitura no worker, parse fatiado, índice instalado
+    -- só quando o plano fica pronto.
+    local cache_game_ids, cache_source_ids
+    if run.load_cache then
+        local folder = skyscraper_config:read("main", "cacheFolder")
+        cache_game_ids, cache_source_ids = Prep.load_caches({
+            cache_folder = folder and utils.strip_quotes(folder) or nil,
+            list_dir = nativefs.getDirectoryItems,
+            read = function(path)
+                local reply = ctl:await({op = "read", path = path},
+                    function(r) return {data = nativefs.read(r.path)} end)
+                if reply and reply.elapsed then metrics:record("worker_read", reply.elapsed) end
+                return reply and reply.data
+            end,
+            normalize = utils.normalize_platform, log = log.write, length = utils.table_length}, ctl)
+    end
+    local source_ids = cache_source_ids or artwork.cached_source_ids
+
+    -- Constantes da execução, lidas uma vez (antes: por ROM).
+    local required = get_required_output_types_for_current_template()
+    local videos_enabled, manuals_enabled = artwork.is_videos_enabled(), artwork.is_manuals_enabled()
+    local plan = Prep.plan({
+        platforms = run.platforms, selected = run.selected,
+        platform_path = function(src) return user_config:get_platform_path(src) end,
+        list_dir = nativefs.getDirectoryItems, info = nativefs.getInfo,
+        matches_ext = skyscraper.filename_matches_extension,
+        get_filename = utils.get_filename, source_of = rom_paths.source,
+        missing_only = run.missing_only,
+        missing_types = function(dest, title) return get_missing_media_types(dest, title, required) end,
+        checkpoint = prep_job, cache_key = cache_key_for, rom_attributes = rom_attributes,
+        cache_lookup = function(dest, source)
+            -- A title or basename hit is not evidence that this physical ROM was cached.
+            local platform_cache = source_ids[utils.normalize_platform(dest)]
+            return platform_cache and platform_cache[source]
+        end,
+        fetch_requirements = function(cached_res)
+            return artwork.get_fetch_requirements(cached_res, videos_enabled, manuals_enabled, run.offline)
+        end,
+        pipeline = run.pipeline_mode, offline = run.offline, log = log.write}, ctl)
+
+    local ledger = Ledger.new(run.run_id)
+    local pipeline = nil
+    if run.pipeline_mode then
+        -- Consumer: um produtor (fetch) e um consumidor (geração). Com
+        -- pipelineOverlap=1 os dois rodam ao mesmo tempo em caches distintos;
+        -- senão o pipeline fica serial. concurrentGeneration não se aplica.
+        pipeline = Pipeline.new(run.settings.queue, run.settings.batch, cache_locks, run.settings.overlap)
+    end
+    Prep.seal(plan, ledger, pipeline, ctl)
+
+    -- Sobras de execuções anteriores não estão consolidadas: a nova execução
+    -- as gera de novo, então o diretório de trabalho começa limpo. Só agora,
+    -- com o plano completo: cancelar antes disso não remove nada.
+    if run.work_root then
+        ctl:set_phase("workdir")
+        local reply = ctl:await({op = "rmrf", path = run.work_root}, function(r)
+            os.execute("rm -rf '" .. r.path:gsub("'", "'\\''") .. "'")
+            return {ok = true}
+        end)
+        if reply and reply.elapsed then metrics:record("worker_rmrf", reply.elapsed) end
+        if reply and reply.ok == false then
+            log.write("Work folder not cleared: " .. tostring(reply.error))
+        end
+    end
+    return {plan = plan, ledger = ledger, pipeline = pipeline, job = prep_job,
+        caches = cache_source_ids and {cache_game_ids, cache_source_ids} or nil}
+end
+
+-- Plano pronto: instala o estado da execução e só então despacha trabalho,
+-- na mesma ordem do laço síncrono anterior.
+local function install_plan(run, result)
+    local plan = result.plan
+    prep_job = nil
+    state.checkpoint = result.job
+    state.resumed_count = plan.resumed
+    state.recovery = result.job and {action = result.job.action, resumed = plan.resumed} or nil
+    if result.caches then
+        artwork.cached_game_ids, artwork.cached_source_ids = result.caches[1], result.caches[2]
+    end
+    -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
+    -- padrão 25) publicados com verificação; o resto sai no flush final.
+    state.consolidation = new_consolidation(run.settings.batch)
+    state.work_dirs = {}
+    state.work_root = run.work_root
+    state.ledger = result.ledger
+    state.pipeline = result.pipeline
+    state.pipeline_fetch_id = nil
+    game_file_map = plan.map
+    state.tasks = plan.tasks
+    state.failed_tasks = plan.failed
+    state.queued_games = {}
+    if scraping_window then scraping_window.title = "Scraping in progress" end
+
+    for _, group in ipairs(plan.platforms) do
+        -- Retain the original discovered source through both phases.
+        if not state.pipeline then
+            for _, entry in ipairs(group.game_list) do table.insert(state.queued_games, entry) end
+        end
+        if state.pipeline then
+            -- Only the scheduler admits pipeline requests to the engine.
+        elseif group.uncached and not run.offline then
+            local platform_path = group.platform_path
+            state.platform_context[platform_path] = {
+                games = group.game_list, -- Sorted game titles matching execution order
+                source = group.src,
+                last_seen_game = nil,
+                rom_path = platform_path
+            }
+            state.pending_platforms = state.pending_platforms + 1
+            local fetch_file, err = rom_paths.create_include(group.fetch_rom_files)
+            if fetch_file then
+                state.include_files[fetch_file] = true
+                state.fetch_batches[fetch_file] = true
+                for index, filename in ipairs(group.fetch_rom_files) do
+                    state.ledger:register(game_file_map[rom_paths.source(platform_path, filename)], "fetch", fetch_file .. ":" .. index)
+                end
+                skyscraper.fetch_artwork(platform_path, group.src, group.dest, nil, fetch_file, group.force_refresh,
+                    group.fetch_rom_files, state.run_id)
+            else
+                channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), loading = false, run_id = state.run_id})
+            end
+        else
+            print("ALL GAMES ARE CACHED FOR " .. group.src)
+        end
+    end
+
+    state.total = state.ledger:summary().total
+    metrics:report("prepared")
+    if state.total > 0 then
+        metrics_begin("run " .. tostring(run.settings.mode))
+        state.scraping = true
+        state.fetch_phase = true
+        state.phase_start_time = love.timer.getTime()
+        -- NOTE: Do NOT clear queued_games here - it may have been populated above for cached platforms
+
+        -- If no platforms need fetching, go straight to generation
+        if not state.pipeline and state.pending_platforms == 0 then
+            log.write("All games cached, starting generation phase")
+            start_generation_phase()
+        end
+
+        -- A janela já está aberta desde a preparação; se a geração terminou
+        -- de imediato (nada a fazer), start_generation_phase já a fechou.
+        if scraping_window and state.scraping then
+            refresh_progress_ui()
+            scraping_window.visible = true
+        end
+    else
+        if scraping_window then scraping_window.visible = false end
+        if not plan.any_selected then
+            show_info_window("No platforms to scrape", "Please select platforms for scraping in settings.")
+        elseif run.missing_only then
+            show_info_window("No missing artwork", "All selected platforms already have complete artwork!")
+        else
+            show_info_window("No platforms to scrape", "Please select platforms for scraping in settings.")
+        end
+        close_checkpoint(true)
+    end
+    checkpoint_flush(true)
+    log.write(string.format("Generated %d Skyscraper tasks", state.total))
+    if dashboard_server_running then write_dashboard_state() end
+end
+
+-- Main function to scrape selected platforms: validações baratas aqui; o
+-- trabalho caro vai para a preparação incremental (prep_ctl), que mostra a
+-- janela já no primeiro quadro.
+local function scrape_platforms(recovery_choice, keep_metrics)
+    if prep_ctl:busy() or state.scraping or state.stopping then
+        log.write("Start ignored: a run is already preparing, running or stopping")
+        return
+    end
     sound.play("nav_confirm")
     log.write("Scraping artwork")
+    if not keep_metrics then metrics_begin("prepare") end
 
     -- Configurações validadas: valor inválido nunca inicia uma execução; o
     -- valor válido é restaurado no config.ini.
@@ -698,7 +951,6 @@ local function scrape_platforms(recovery_choice)
     end
     -- Load selected platforms
     local selected_platforms = user_config:get().platformsSelected
-    local rom_path, _ = user_config:get_paths() -- kept for reference; per-platform path resolved below
     if cache_locks:suspended() then
         -- A previous child was never confirmed stopped; confirm before reuse.
         cache_locks:settle(skyscraper.restart_threads())
@@ -718,313 +970,77 @@ local function scrape_platforms(recovery_choice)
     end
     state.tasks_in_progress = {}
     state.completed_sources = {}
+    close_checkpoint(false)
     run_sequence = run_sequence + 1
     state.run_id = tostring(run_sequence)
-    state.ledger = Ledger.new(state.run_id)
+    -- O ledger/pipeline/consolidação desta execução só existem quando o plano
+    -- fica pronto; até lá nada de execuções anteriores é exibido como atual.
+    state.ledger = nil
+    state.consolidation = nil
+    state.pipeline = nil
+    state.pipeline_fetch_id = nil
     state.settings = settings
     state.stopping = false
     state.run_status = nil
     state.termination_unconfirmed = false
     state.recovery = nil
+    state.resumed_count = 0
     state.progress_timer = 0
-    if scraping_window then scraping_window.title = "Scraping in progress" end
-    -- Journal persistente: retoma um job compatível interrompido, revalidando
-    -- fonte, perfil e arte publicada antes de pular qualquer ROM.
-    state.checkpoint = open_checkpoint(recovery_choice)
-    -- Consolidação incremental: lotes por plataforma (pipelineBatchTarget,
-    -- padrão 25) publicados com verificação; o resto sai no flush final.
-    do
-        state.consolidation = new_consolidation(settings.batch)
-        state.work_dirs = {}
-        local _, output_path = skyscraper_config:get_paths()
-        output_path = output_path and utils.strip_quotes(output_path) or ""
-        state.work_root = output_path ~= "" and consolidation_work.root(output_path) or nil
-        -- Sobras de execuções anteriores não estão consolidadas: a nova execução
-        -- as gera de novo, então o diretório de trabalho começa limpo.
-        if state.work_root then
-            os.execute("rm -rf '" .. state.work_root:gsub("'", "'\\''") .. "'")
-        end
-    end
     state.cache_keys = {}
-    state.pipeline = nil
-    state.pipeline_fetch_id = nil
-    if settings.mode == "consumer" then
-        -- Consumer: um produtor (fetch) e um consumidor (geração). Com
-        -- pipelineOverlap=1 os dois rodam ao mesmo tempo em caches distintos;
-        -- senão o pipeline fica serial. concurrentGeneration não se aplica.
-        state.pipeline = Pipeline.new(settings.queue, settings.batch, cache_locks, settings.overlap)
-    end
     state.fetch_batches = {}
     state.include_files = {}
     state.platform_context = {}
     state.pending_platforms = 0
     game_file_map = {}
 
-    -- Cache IP address before starting scrape
-    dashboard_cached_ip = utils.get_ip_address()
+    -- Cache IP address before starting scrape (probe no worker; antes travava o update).
+    if not prep_send({op = "ip", id = 0, run_id = "ip"}) then dashboard_cached_ip = utils.get_ip_address() end
 
-    -- Process cached data from quickid and db
-    if state.pipeline or user_config:read("main", "parseCache") == "1" then
-        artwork.process_cached_data()
+    local _, output_path = skyscraper_config:get_paths()
+    output_path = output_path and utils.strip_quotes(output_path) or ""
+    local ordered = {}
+    for src, dest in utils.orderedPairs(platforms or {}) do ordered[#ordered + 1] = {src = src, dest = dest} end
+    local run = {
+        run_id = state.run_id, choice = recovery_choice, settings = settings,
+        platforms = ordered, selected = selected_platforms or {},
+        load_cache = settings.mode == "consumer" or user_config:read("main", "parseCache") == "1",
+        pipeline_mode = settings.mode == "consumer",
+        missing_only = scrape_missing_only, offline = offline_mode,
+        work_root = output_path ~= "" and consolidation_work.root(output_path) or nil,
+    }
+    assert(prep_ctl:start(state.run_id, function(ctl) return prepare_run(ctl, run) end))
+    state.prep_run = run
+    state.prep_started_at = love.timer.getTime()
+    metrics.label = "prepare " .. tostring(settings.mode)
+    log.write("Preparing scrape (run " .. state.run_id .. ")")
+    if scraping_window then
+        scraping_window.title = "Preparing scrape..."
+        local ui_platform, ui_game = scraping_window ^ "platform", scraping_window ^ "game"
+        if ui_platform then ui_platform.text = "Preparing" end
+        if ui_game then ui_game.text = "" end
+        local scraping_log = scraping_window ^ "scraping_log"
+        if scraping_log then scraping_log.text = "" end
+        state.log = {}
+        refresh_prep_ui()
+        scraping_window.visible = true
+        scraping_window.fade = 0 -- Reset fade transition
     end
-    -- For each source = destionation pair in config, fetch and update artwork
-    for src, dest in utils.orderedPairs(platforms or {}) do
-        if not selected_platforms[src] or selected_platforms[src] == "0" or dest == "unmapped" then
-            log.write("Skipping " .. src)
-            goto skip
-        end
-
-        -- Use platform root to support dual storage cards
-        local platform_path = user_config:get_platform_path(src)
-        if not platform_path or platform_path == "" then
-            log.write("Skipping " .. src .. " because ROM path is unavailable")
-            goto skip
-        end
-
-        -- Identify if this platform needs fetching
-        local uncached_games = false
-        local force_refresh = false
-        local game_list = {}
-
-        -- Get list of files and per-game subfolders
-        local files = nativefs.getDirectoryItems(platform_path)
-        if not files or #files == 0 then
-            log.write("No roms found in " .. platform_path)
-            goto skip
-        end
-
-        -- Filter files -> ROMs
-        local roms = {}
-        for _, file in pairs(files) do
-            local full_path = string.format("%s/%s", platform_path, file)
-            local file_info = nativefs.getInfo(full_path)
-            if file_info then
-                if file_info.type == "file" then
-                    -- Verify if extension matches peas file
-                    if skyscraper.filename_matches_extension(file, dest) then
-                        table.insert(roms, file)
-                    else
-                        log.write(string.format(
-                            "Skipping file %s because it doesn't match any supported extensions for %s", file, dest))
-                    end
-                elseif file_info.type == "directory" then
-                    -- Ignore hidden metadata folders
-                    if file:sub(1, 1) == "." then
-                        goto next_file
-                    end
-                    if dest == "pc" then
-                        -- DOS often uses per-game folders; treat folder names as ROM identifiers
-                        table.insert(roms, file)
-                    else
-                        -- Pick first matching ROM inside folder preferring m3u files
-                        local sub_items = nativefs.getDirectoryItems(full_path) or {}
-                        local candidate, fallback
-                        for _, sub in ipairs(sub_items) do
-                            local rel = string.format("%s/%s", file, sub)
-                            if skyscraper.filename_matches_extension(sub, dest) or
-                                skyscraper.filename_matches_extension(rel, dest) then
-                                -- Prefer playlist aggregators
-                                local lower = sub:lower()
-                                if lower:match("%.m3u$") then
-                                    candidate = rel;
-                                    break
-                                end
-                                if not fallback then
-                                    fallback = rel
-                                end
-                            end
-                        end
-                        if candidate or fallback then
-                            table.insert(roms, candidate or fallback)
-                        end
-                    end
-                end
-            end
-            ::next_file::
-        end
-
-        -- Iterate over ROMs
-        table.sort(roms)
-        local seen_sources = {}
-        local fetch_rom_files = {}
-        for _, rom in ipairs(roms) do
-            -- Get the title without extension
-            local game_title = utils.get_filename(rom)
-
-            local source_path = rom_paths.source(platform_path, rom)
-            if seen_sources[source_path] or game_file_map[source_path] then goto continue_rom end
-            seen_sources[source_path] = true
-
-            -- Identify which media types we actually need to scrape for this game
-            local missing_in_catalogue = {}
-            local needs_scraping = false
-
-            if scrape_missing_only then
-                missing_in_catalogue = get_missing_media_types(dest, game_title)
-                for _, is_missing in pairs(missing_in_catalogue) do
-                    if is_missing then
-                        needs_scraping = true
-                        break
-                    end
-                end
-            else
-                -- Scrape all: we need everything the template requires
-                missing_in_catalogue = get_required_output_types_for_current_template()
-                needs_scraping = true
-            end
-
-            -- Skip game if it has complete artwork and we only care about missing stuff
-            if not needs_scraping then
-                goto continue_rom
-            end
-
-            -- Retomada: só pula com evidência atual (fonte, perfil e arte
-            -- publicada conferem); arte ausente/alterada volta a ser gerada.
-            if state.checkpoint then
-                local verdict = state.checkpoint:plan(source_path, dest, cache_key_for(dest),
-                    rom_attributes(source_path))
-                if verdict == "skip" then
-                    local entry = {
-                        title = game_title, game_file = rom, filename = rom,
-                        source_path = source_path, platform_path = platform_path,
-                        input_folder = src, platform = dest, skipped = true, resumed = true,
-                        outcome = "skipped", reason = "Resumed: verified catalogue output unchanged"
-                    }
-                    game_file_map[source_path] = entry
-                    state.ledger:add(entry)
-                    if state.pipeline then state.pipeline:add(entry, cache_key_for(dest), true) end
-                    state.resumed_count = state.resumed_count + 1
-                    if state.recovery then state.recovery.resumed = state.resumed_count end
-                    goto continue_rom
-                elseif verdict ~= "pending" then
-                    log.write(string.format("Checkpoint: %s needs %s", source_path, verdict))
-                end
-            end
-
-            -- Check if game requires online fetch
-            local pea_key = utils.normalize_platform(dest)
-            local platform_cache = artwork.cached_source_ids[pea_key]
-            -- A title or basename hit is not evidence that this physical ROM was cached.
-            local cached_res = platform_cache and platform_cache[source_path]
-
-            local videos_enabled = artwork.is_videos_enabled()
-            local manuals_enabled = artwork.is_manuals_enabled()
-
-            local needs_fetch, refresh = artwork.get_fetch_requirements(cached_res, videos_enabled, manuals_enabled, offline_mode)
-            if needs_fetch and not rom:find("[\r\n%z]") then
-                table.insert(fetch_rom_files, rom)
-                uncached_games = true
-                force_refresh = force_refresh or refresh
-            end
-
-            local entry = {
-                title = game_title, game_file = rom, filename = rom,
-                source_path = source_path, platform_path = platform_path,
-                input_folder = src, platform = dest, skipped = false, refresh = refresh,
-                -- Cache já utilizável: pronto sem download de rede.
-                cache_hit = not needs_fetch and cached_res ~= nil and cached_res.title == true
-            }
-            game_file_map[source_path] = entry
-            state.ledger:add(entry)
-            state.tasks = state.tasks + 1
-            if rom:find("[\r\n%z]") then
-                entry.outcome, entry.reason = "skipped", "Unsupported include-list filename"
-                state.tasks = state.tasks - 1
-                state.failed_tasks[#state.failed_tasks + 1] = source_path
-            end
-            if state.pipeline then
-                if offline_mode and not entry.outcome and not (cached_res and cached_res.title) then
-                    entry.outcome, entry.reason = "skipped", "No verified offline cache data"
-                    state.tasks = state.tasks - 1
-                    state.failed_tasks[#state.failed_tasks + 1] = source_path
-                end
-                state.pipeline:add(entry, cache_key_for(dest), not needs_fetch and cached_res and cached_res.title == true)
-            end
-            table.insert(game_list, entry)
-
-            ::continue_rom::
-        end
-
-        -- Retain the original discovered source through both phases.
-        if not state.pipeline then
-            for _, entry in ipairs(game_list) do table.insert(state.queued_games, entry) end
-        end
-
-        if state.pipeline then
-            -- Only the scheduler admits pipeline requests to the engine.
-        elseif uncached_games and not offline_mode then
-            state.platform_context[platform_path] = {
-                games = game_list, -- Sorted game titles matching execution order
-                source = src,
-                last_seen_game = nil,
-                rom_path = platform_path
-            }
-            state.pending_platforms = state.pending_platforms + 1
-
-            local fetch_file, err = rom_paths.create_include(fetch_rom_files)
-            if fetch_file then
-                state.include_files[fetch_file] = true
-                state.fetch_batches[fetch_file] = true
-                for index, filename in ipairs(fetch_rom_files) do
-                    state.ledger:register(game_file_map[rom_paths.source(platform_path, filename)], "fetch", fetch_file .. ":" .. index)
-                end
-                skyscraper.fetch_artwork(platform_path, src, dest, nil, fetch_file, force_refresh, fetch_rom_files, state.run_id)
-            else
-                channels.SKYSCRAPER_OUTPUT:push({error = tostring(err), loading = false, run_id = state.run_id})
-            end
-        else
-            print("ALL GAMES ARE CACHED FOR " .. src)
-        end
-        ::skip::
-    end
-
-    state.total = state.ledger:summary().total
-    if state.pipeline then state.pipeline:seal() end
-    if state.total > 0 then
-        state.scraping = true
-        state.fetch_phase = true
-        state.phase_start_time = love.timer.getTime()
-        -- NOTE: Do NOT clear queued_games here - it may have been populated above for cached platforms
-
-        -- If no platforms need fetching, go straight to generation
-        if not state.pipeline and state.pending_platforms == 0 then
-            log.write("All games cached, starting generation phase")
-            start_generation_phase()
-        end
-
-        if scraping_window then
-            refresh_progress_ui()
-            scraping_window.visible = true
-            scraping_window.fade = 0 -- Reset fade transition
-        end
-    else
-        -- Determine if platforms were actually selected
-        local any_platform_selected = false
-        for src, dest in pairs(platforms or {}) do
-            if selected_platforms[src] and selected_platforms[src] ~= "0" and dest ~= "unmapped" then
-                any_platform_selected = true
-                break
-            end
-        end
-
-        if not any_platform_selected then
-            show_info_window("No platforms to scrape", "Please select platforms for scraping in settings.")
-        elseif scrape_missing_only then
-            show_info_window("No missing artwork", "All selected platforms already have complete artwork!")
-        else
-            show_info_window("No platforms to scrape", "Please select platforms for scraping in settings.")
-        end
-        close_checkpoint(true)
-    end
-    checkpoint_flush(true)
-    log.write(string.format("Generated %d Skyscraper tasks", state.total))
+    if dashboard_server_running then write_dashboard_state() end
 end
 
 -- Dashboard server helpers
-local function write_dashboard_state(extra)
+function write_dashboard_state(extra)
     local data = extra or {}
     -- Only set from state if not already provided in 'extra'
-    if data.scraping == nil then data.scraping = state.scraping end
+    local preparing = prep_ctl:busy()
+    if data.scraping == nil then data.scraping = state.scraping or preparing end
+    if preparing and data.status == nil and not data.shutdown then
+        local lines = Prep.lines(prep_ctl, prep_ctl.state == "stopping")
+        data.status = prep_ctl.state == "stopping" and "stopping" or "preparing"
+        data.phase = data.phase or "preparing"
+        data.platform = data.platform or lines.cache
+        data.game = data.game or lines.output
+    end
     if data.phase == nil then data.phase = state.fetch_phase and "fetch" or "generate" end
     if data.gen_total == nil then data.gen_total = state.total or 0 end
     if data.gen_done == nil then data.gen_done = (state.total or 0) - (state.tasks or 0) end
@@ -1036,7 +1052,7 @@ local function write_dashboard_state(extra)
     if data.pending_platforms == nil then data.pending_platforms = state.pending_platforms or 0 end
 
     -- Current game/platform from scraping window UI
-    if scraping_window then
+    if scraping_window and not preparing then
         local ui_platform = scraping_window ^ "platform"
         local ui_game = scraping_window ^ "game"
         local ui_source = scraping_window ^ "scraper_source"
@@ -1194,6 +1210,7 @@ local function halt_scraping(reason)
     if dashboard_server_running then
         write_dashboard_state()
     end
+    metrics:report(kind)
     if not reason and state.ledger then show_info_window("Scraping cancelled", summary_text("cancelled")) end
 end
 
@@ -1261,6 +1278,7 @@ function start_generation_phase()
 
         close_checkpoint(true)
         state.run_status = "finished"
+        metrics:report("finished")
         show_info_window("Finished scraping", summary_text("finished"))
         log_run_summary("finished")
     end
@@ -1280,9 +1298,11 @@ end
 local function verify_pipeline_cache(entry)
     -- Read the actual platform cache again after the worker closes its child.
     -- Never fall back to a stale in-memory or basename-only cache hit.
-    local entries = artwork.process_cached_by_platform(utils.normalize_platform(entry.platform))
-    local resources = entries and entries[entry.source_path]
-    return resources and resources.title == true
+    -- Consulta pontual (antes: reindexava o cache inteiro da plataforma a
+    -- cada ROM buscada, um travamento crescente com o tamanho do cache).
+    local resources = metrics:measure("verify_cache", artwork.cached_resources_for,
+        utils.normalize_platform(entry.platform), entry.source_path)
+    return resources ~= nil and resources.title == true
 end
 
 local function finish_pipeline()
@@ -1296,6 +1316,7 @@ local function finish_pipeline()
     local scraping_log = scraping_window ^ "scraping_log"
     if scraping_log then scraping_log.text = "" end
     state.run_status = "finished"
+    metrics:report("finished")
     show_info_window("Finished scraping", summary_text("finished"))
     log_run_summary("finished")
 end
@@ -1594,6 +1615,7 @@ local function update_state(t)
                 end
                 -- Show success message
                 state.run_status = "finished"
+                metrics:report("finished")
                 show_info_window("Finished scraping", summary_text("finished"))
                 log_run_summary("finished")
             end
@@ -1618,7 +1640,12 @@ end
 
 -- "Start Scraping": com um job interrompido, pergunta antes (retomar é o padrão).
 local function request_scrape()
-    local ok, prompt = pcall(peek_recovery)
+    if prep_ctl:busy() or state.scraping or state.stopping then
+        log.write("Start ignored: a run is already preparing, running or stopping")
+        return
+    end
+    metrics_begin("prepare")
+    local ok, prompt = pcall(metrics.measure, metrics, "recovery_check", peek_recovery)
     if not ok then
         log.write("Checkpoint: recovery check failed: " .. tostring(prompt))
         prompt = nil
@@ -1628,9 +1655,10 @@ local function request_scrape()
         recovery_prompt = prompt
         recovery_fade = 0
         log.write("Checkpoint: interrupted job found (" .. prompt.kind .. "), asking user")
+        metrics:report("recovery prompt")
         return
     end
-    scrape_platforms()
+    scrape_platforms(nil, true)
 end
 
 -- action: "a" (padrão), "x" (execução nova, só job compatível) ou "b" (cancelar)
@@ -2335,7 +2363,101 @@ local function process_game_queue()
     end
 end
 
+-- Resultados do worker de E/S: só a resposta esperada da preparação atual é
+-- aceita; o resto (execução cancelada, pedido antigo) é descartado.
+local function drain_prep_results()
+    for _ = 1, 8 do
+        local msg = channels.PREP_RESULT:pop()
+        if not msg then break end
+        if msg.op == "ip" and msg.run_id == "ip" then
+            if msg.data then dashboard_cached_ip = msg.data end
+            metrics:record("worker_ip", msg.elapsed)
+        elseif not prep_ctl:deliver(msg) then
+            log.write(string.format("Ignoring stale preparation result (%s, run %s)",
+                tostring(msg.op), tostring(msg.run_id)))
+        end
+    end
+end
+
+-- Cancelamento/falha antes do despacho: nada foi enviado ao motor; o job de
+-- checkpoint é descartado sem gravar (journal e arte publicada intactos).
+local function settle_preparation(kind, detail)
+    if prep_job then prep_job:discard(); prep_job = nil end
+    state.prep_run, state.prep_started_at = nil, nil
+    state.run_id = nil
+    state.run_status = kind == "failed" and "stopped" or "cancelled"
+    if scraping_window then
+        scraping_window.visible = false
+        scraping_window.title = "Scraping in progress"
+    end
+    metrics:report(kind)
+    if dashboard_server_running then write_dashboard_state() end
+    if kind == "failed" then
+        show_info_window("Preparation failed",
+            "Scraping did not start: " .. tostring(detail) .. "\nExisting artwork and checkpoints were not changed.")
+    else
+        show_info_window("Scraping cancelled",
+            "Cancelled while preparing. Nothing was sent to the scraper;\nexisting artwork and checkpoints were not changed.")
+    end
+end
+
+local function cancel_preparation()
+    if not prep_ctl:cancel() then return false end
+    -- Mostra "Stopping safely..." por um quadro antes de assentar.
+    prep_stop_frames = 2
+    log.write("Stop requested during preparation: stopping safely")
+    if scraping_window then scraping_window.title = "Stopping safely..." end
+    refresh_prep_ui()
+    if dashboard_server_running then write_dashboard_state() end
+    return true
+end
+
+local prep_ui_timer = 0
+local function step_preparation(dt)
+    if prep_ctl.state == "stopping" then
+        prep_stop_frames = prep_stop_frames - 1
+        if prep_stop_frames > 0 then return end
+    end
+    local status, result = prep_ctl:step()
+    if status == "running" or status == "waiting" then
+        prep_ui_timer = prep_ui_timer + dt
+        if prep_ui_timer >= 0.1 then
+            prep_ui_timer = 0
+            refresh_prep_ui()
+        end
+        return
+    end
+    prep_ui_timer = 0
+    if status == "cancelled" then
+        log.write("Preparation cancelled: no scraping work was dispatched")
+        settle_preparation("cancelled")
+    elseif status == "failed" then
+        log.write("Preparation failed: " .. tostring(result))
+        settle_preparation("failed", result)
+    elseif status == "done" then
+        local run = state.prep_run
+        state.prep_run, state.prep_started_at = nil, nil
+        log.write(string.format("Preparation finished in %d updates (%d yields, longest %.0f ms)",
+            prep_ctl.steps, prep_ctl.yields, prep_ctl.max_step * 1000))
+        local ok, err = pcall(install_plan, run, result)
+        if not ok then
+            log.write("Starting the prepared run failed: " .. tostring(err))
+            if state.ledger then
+                halt_scraping(tostring(err))
+                show_info_window("Scraping stopped", summary_text("stopped"))
+            else
+                if result and result.job then result.job:discard() end
+                settle_preparation("failed", err)
+            end
+        end
+    end
+end
+
 function main:update(dt)
+    metrics:tick()
+    drain_prep_results()
+    if prep_ctl:busy() then step_preparation(dt) end
+
     if quit_pending then
         quit_timer = quit_timer - dt
         if quit_timer <= 0 then
@@ -2385,7 +2507,7 @@ function main:update(dt)
     end
     -- If a preview was scheduled and the user paused, generate it now
     if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at
-        and not (state.pipeline and state.scraping) then
+        and not (state.pipeline and state.scraping) and not prep_ctl:busy() then
         -- Ensure we're still on the same template that was scheduled
         if scheduled_template_index == current_template then
             generate_preview_now()
@@ -2428,7 +2550,7 @@ function main:update(dt)
     end
 
     -- Periodically write dashboard state for the live server
-    if dashboard_server_running and state.scraping then
+    if dashboard_server_running and (state.scraping or prep_ctl:busy()) then
         dashboard_write_timer = dashboard_write_timer + dt
         if dashboard_write_timer >= 0.5 then
             dashboard_write_timer = 0
@@ -2443,7 +2565,7 @@ function main:update(dt)
                     end
                 end
             end
-            write_dashboard_state()
+            metrics:measure("dashboard_write", write_dashboard_state)
         end
     end
 
@@ -2465,6 +2587,7 @@ function main:draw()
     scraping_window:draw()
     draw_core_reminder_popup()
     draw_recovery_popup()
+    if prep_ctl:busy() then metrics:first_render() end
 
     local popup_active = info_window.visible or scraping_window.visible or showing_core_reminder
         or recovery_prompt ~= nil
@@ -2542,6 +2665,14 @@ function main:keypressed(key)
         if map[key] then answer_recovery(map[key]) end
         return
     end
+    -- Preparando: só cancelar; nenhum outro início, menu ou Settings.
+    if prep_ctl:busy() then
+        if key == "escape" and prep_ctl.state == "preparing" then
+            sound.play("nav_back")
+            cancel_preparation()
+        end
+        return
+    end
     if key == "escape" or key == "return" then
         if showing_core_reminder then
             sound.play("nav_back")
@@ -2567,7 +2698,7 @@ function main:keypressed(key)
     if not state.scraping and not info_window.visible then
         menu:keypressed(key)
     end
-    if key == "lalt" and not (state.pipeline and state.scraping) then
+    if key == "lalt" and not (state.pipeline and state.scraping) and not state.stopping then
         sound.play("nav_confirm")
         scenes:push("settings")
     end
@@ -2576,6 +2707,13 @@ end
 function main:gamepadpressed(joystick, button)
     if recovery_prompt then
         if button == "a" or button == "b" or button == "x" then answer_recovery(button) end
+        return true
+    end
+    if prep_ctl:busy() then
+        if button == "b" and prep_ctl.state == "preparing" then
+            sound.play("nav_back")
+            cancel_preparation()
+        end
         return true
     end
     -- Map 'b' button to back/cancel/escape action

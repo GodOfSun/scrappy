@@ -221,6 +221,14 @@ function Job:close(finished)
     return ok, err
 end
 
+-- Preparação cancelada ou falha antes de qualquer despacho: libera a posse
+-- sem gravar nada, então o journal em disco (job anterior incluído) fica
+-- exatamente como estava.
+function Job:discard()
+    if active[self.journal.path] == self then active[self.journal.path] = nil end
+    self.discarded = true
+end
+
 function Job:counts()
     local c = {skip = 0, repair = 0, changed = 0, pending = 0}
     for _, v in pairs(self.decisions) do c[v] = c[v] + 1 end

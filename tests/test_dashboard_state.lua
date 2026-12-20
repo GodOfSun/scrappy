@@ -35,6 +35,13 @@ local encoded = DS.encode(data)
 assert(not encoded:find("secret", 1, true) and not encoded:find("userCreds", 1, true), "vazamento de credencial")
 assert(json.decode(encoded).status == "running", "status inválido vira o derivado")
 
+-- Preparação: status próprio, sem contadores (o total ainda não é conhecido).
+local prep = json.decode(DS.encode({scraping = true, status = "preparing", phase = "preparing",
+    platform = "Preparing: Discovering ROMs (platform 1/3)", game = "Discovered: 120 entries (total not known yet)",
+    failed = {}, logs = {}}))
+assert(prep.status == "preparing" and prep.counts == nil and prep.finished == nil)
+assert(prep.platform:find("Discovering", 1, true) and prep.game:find("not known", 1, true))
+
 -- Execução parcial não é marcada como concluída.
 local stopped = json.decode(DS.encode({scraping = false, status = "cancelled", failed = {}, logs = {}}))
 assert(stopped.finished == nil and stopped.status == "cancelled")

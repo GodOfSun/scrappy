@@ -163,3 +163,41 @@ Do not test concurrently with the live scrape. No device files created or remove
 - `/mnt/sdcard/scrappy-provider-tests/recovery-*/`: planned isolated catalogue, inputs, persistent journal, generated Lua harness and report; register exact path after test.
 - `/mnt/sdcard/scrappy-provider-tests/recovery-dx7sw5a1/`: final recovery probe executed successfully, 36 consolidated PNGs, persistent journal and all safety checks passed. Preserve `report.json` until archive; original caches, ROM metadata and generated PNGs unchanged.
 - `/tmp/scrappy-provider-test/scripts/provider_recovery_probe.py`: transfer and execution confirmed by the reported successful probe. No cleanup performed.
+
+## Responsividade da preparação — planejado, ainda não executado (19/12/2026)
+
+Roteiro em `tests/ui_responsiveness_trace.md`. Nenhum arquivo foi criado no aparelho ainda; registrar os caminhos exatos após cada execução.
+
+| Caminho no RG35XX | Finalidade | Situação |
+|---|---|---|
+| `/tmp/scrappy-resp-test.tar` | Pacote `lib`, `helpers`, `scenes` desta change (sem credenciais) | Envio planejado |
+| `/tmp/responsiveness_bench.sh`, `/tmp/ui_bench.sh` | Scripts de coleta | Envio planejado |
+| `/mnt/sdcard/scrappy-resp-bench-app-antes.tar` | Backup da instalação (inclui `config.ini`, que pode conter credenciais: não copiar nem expor) | Planejado; remover só depois da restauração conferida |
+| `/mnt/sdcard/scrappy-resp-bench/config.ini.orig` | Backup do `config.ini` antes do primeiro `prep` (pode conter credenciais) | Planejado; usado por `restore` |
+| `/mnt/sdcard/scrappy-resp-bench/fixture/roms/PS/` | 15.000 arquivos `.zip` vazios sintéticos | Planejado; remover na limpeza |
+| `/mnt/sdcard/scrappy-resp-bench/<nome>/` | Catálogo isolado, `run.log`, `timing.txt`, `sources.*`, `res.csv` | Planejado; preservar `timing.txt`/relatório até o arquivamento |
+| `<gameListFolder>/.scrappy-work/` | Diretórios de trabalho da geração (Classic offline do fixture) | Esperado; a nova versão limpa ao iniciar; remover na limpeza |
+| `.scrappy/data/checkpoints/scrape-job.*` | Journal das execuções de teste | Esperado; conferir antes da limpeza |
+
+### Primeira tentativa (reportada 19/12/2026)
+
+- `/mnt/sdcard/scrappy-resp-bench/fixture/roms/PS/`: fixture de 15.000 `.zip` vazios criado.
+- `/mnt/sdcard/scrappy-resp-bench/config.ini.orig`: backup do `config.ini` criado pelo primeiro `prep` (pode conter credenciais; usado por `restore`).
+- `/mnt/sdcard/scrappy-resp-bench/base-big-classic/`: `prep` incompleto (o muOS não tem `stat`); contém só `catalogue/` vazio, `params` e `sources.before` inválido. Não usar nos resultados; remover na limpeza. A medição usa o nome `base-big-classic2`.
+- `config.ini` da instalação já ficou com as chaves de teste (`scrapePipelineMode`, `timingDiagnostics`, `cataloguePath`, `offlineMode`, `platformPaths`/`platformsSelected` de PS); `restore` devolve o original.
+- `/mnt/sdcard/scrappy-resp-bench/base-big-classic2/`: inválida — o `prep` não desmarcou as outras plataformas (`config.ini` em CRLF) e a execução varreu a coleção real até ser encerrada com `kill -9`. Não usar; remover na limpeza.
+- `/mnt/sdcard/scrappy-resp-bench/base-big-classic3/`: baseline válido (versão antiga, só PS = fixture), com monitor `ui_bench.sh mon` em segundo plano (PID em `/tmp/resp-mon.pid`, saída em `/tmp/resp-mon.out`).
+- `/tmp/responsiveness_bench.sh`, `/tmp/ui_bench.sh`: enviados.
+- `/mnt/sdcard/scrappy-resp-bench/base-big-classic3/`: baseline Classic coletado (`run.log`, `res.csv`, `sources.*`). `sources_unchanged=NO` foi só data ±1 s em 7.512 arquivos (exFAT, resolução de 2 s, após reinício); nomes e tamanhos idênticos. O app seguiu gerando até ~02:40 e o aparelho foi reiniciado; `/tmp` foi apagado e os scripts reenviados.
+- **Escopo reduzido a Consumer (decisão do usuário, 20/12/2026).**
+- `/mnt/sdcard/scrappy-resp-bench/fixture3k/roms/PS/`: 3.000 `.zip` vazios (criados em 8 s via python3). Remover na limpeza.
+- `/mnt/sdcard/scrappy-resp-bench/base-3k-consumer/`: baseline Consumer (versão antiga), monitor em segundo plano (PID em `/tmp/resp-mon.pid`).
+- O fixture de 15.000 (`fixture/roms/PS/`) fica sem uso; remover na limpeza.
+- `base-3k-consumer/` coletado (sources_unchanged=yes). Resultado: 3.000 skipped (sem cache, esperado).
+- `/mnt/sdcard/scrappy-resp-bench/base-real-consumer/`: baseline Consumer com a pasta real `/mnt/sdcard/Roms/SFC` (1.915 ROMs, só leitura; offline; catálogo isolado). Monitor em `/tmp/resp-mon.pid`.
+- Medições de LuaJIT em `/tmp/scrappy-peek-bench/` e `/tmp/scrappy-peek-bench.tar` (somem no reinício).
+- `base-real-consumer/` coletado (sources_unchanged=yes).
+- **Versão nova instalada (20/12/2026)**: 14 arquivos sobre a instalação (lib/, helpers/, scenes/, scripts/), conferidos por md5. Inclui a change anterior `validate-multi-provider-compatibility`, que faltava no aparelho. Pacote em `/tmp/scrappy-resp-test.tar` e `/tmp/new.md5`. Restaurar com o backup `/mnt/sdcard/scrappy-resp-bench-app-antes.tar` (não remove os 4 arquivos novos: `lib/scrape_prep.lua`, `lib/cache_index.lua`, `lib/ui_metrics.lua`, `lib/backend/prep_backend.lua`, nem os `scripts/provider_*probe.py`).
+- `/mnt/sdcard/scrappy-resp-bench/new-real-consumer/`: versão nova, Consumer, SFC real, offline. Monitor em `/tmp/resp-mon.pid`.
+- `new-real-consumer/` coletado (2 linhas Timing; sources_unchanged=yes).
+- `/mnt/sdcard/scrappy-resp-bench/new-3k-cancel/`: versão nova, Consumer, fixture 3k, teste de cancelamento com B durante a preparação. Monitor em `/tmp/resp-mon.pid`.

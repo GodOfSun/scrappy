@@ -15,6 +15,9 @@ pipelineBatchTarget=25
 pipelineOverlap=0
 ; 1 (default) offers to resume an interrupted compatible job; 0 always starts fresh
 resumeJobs=1
+; 1 logs "Timing:" lines (preparation phases, first frame, longest UI gap,
+; cancel response, worst maintenance step). Diagnostics only; default 0.
+timingDiagnostics=0
 accentMode=muos
 accentSource=muos
 customAccent=cbaa0f
