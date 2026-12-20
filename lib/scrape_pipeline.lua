@@ -18,7 +18,20 @@ function Pipeline.new(capacity, target, locks, overlap)
     return setmetatable({capacity = positive_integer(capacity, 50),
         target = positive_integer(target, 25), items = {}, ordered = {}, ready = {},
         running = {}, batch = nil, sealed = false, stopped = false, overlap = overlap == true,
-        yield_cache = nil, locks = locks or CacheLock.new()}, Pipeline)
+        yield_cache = nil, locks = locks or CacheLock.new(), fetch_size = 1, group = nil}, Pipeline)
+end
+
+-- Fetch em lote (opt-in). size > 1 permite um processo do motor para vários
+-- itens pendentes do mesmo cache; eligible(entry, first_entry) decide, por ROM,
+-- se pode acompanhar o primeiro (nome seguro, mesmo provedor/refresh).
+function Pipeline:set_fetch_batch(size, eligible)
+    self.fetch_size = positive_integer(size, 1)
+    self.fetch_eligible = eligible
+end
+
+-- Vagas da fila de prontos já reservadas pelos membros do fetch em andamento.
+function Pipeline:reserved()
+    return self.group and self.group.open or 0
 end
 
 function Pipeline:add(entry, cache, cached)
@@ -106,6 +119,24 @@ function Pipeline:next_fetch()
             if item.cache == self.yield_cache then self.yield_cache = nil end
             item.state = "fetching"
             self.running.fetch = item
+            local group = {owner = item, items = {item}, open = 1}
+            self.group = group
+            if self.fetch_size > 1 and self.fetch_eligible and not item.individual
+                and self.fetch_eligible(item.entry, item.entry) then
+                -- Contíguo e determinístico: só itens pendentes do mesmo cache, na ordem do plano,
+                -- cada membro reservando a própria vaga da fila de prontos.
+                local room = math.min(self.fetch_size, self.capacity - #self.ready)
+                for _, other in ipairs(self.ordered) do
+                    if #group.items >= room then break end
+                    if other ~= item and other.state == "pending" and not other.done and not other.cached
+                        and other.cache == item.cache then
+                        if other.individual or not self.fetch_eligible(other.entry, item.entry) then break end
+                        other.state = "fetching"
+                        group.items[#group.items + 1] = other
+                        group.open = group.open + 1
+                    end
+                end
+            end
             return item
         end
     end
@@ -118,7 +149,7 @@ function Pipeline:next(allow)
     if not self.overlap and next(self.running) then return nil end
     -- Admit verified cached inputs without remote traffic, up to capacity.
     for _, item in ipairs(self.ordered) do
-        if #self.ready == self.capacity then break end
+        if #self.ready + self:reserved() >= self.capacity then break end
         if item.state == "pending" and not item.done and item.cached then self:enqueue(item) end
     end
     if not self.running.generate and (not allow or allow.generate) then
@@ -133,20 +164,48 @@ function Pipeline:next(allow)
     end
 end
 
+-- Membro ativo de uma fase pelo caminho de origem (nil se não estiver ativo).
+function Pipeline:member(phase, source)
+    if phase == "fetch" then
+        if not self.group then return nil end
+        for _, item in ipairs(self.group.items) do
+            if item.entry.source_path == source and item.state == "fetching" then return item end
+        end
+        return nil
+    end
+    local item = self.running.generate
+    if item and item.entry.source_path == source and item.state == "generating" then return item end
+end
+
 -- Call ONLY for a correlated terminal event after process close. Fetch success
--- must also be backed by verified usable persisted cache data.
-function Pipeline:complete(phase, source, outcome, cache_verified)
-    local item = self.running[phase]
-    local expected = phase == "fetch" and "fetching" or phase == "generate" and "generating"
-    if not item or item.entry.source_path ~= source or item.state ~= expected then return false end
-    self.running[phase] = nil
-    self.locks:release(item.cache, item)
-    if phase == "generate" and not (self.batch and #self.batch > 0) then self.yield_cache = item.cache end
-    if phase == "fetch" and outcome == "success" and cache_verified then
+-- must also be backed by verified usable persisted cache data. repair devolve
+-- a ROM de um lote ao caminho individual (uma única vez, sem sucesso inventado).
+-- O cache só é liberado quando o último membro do grupo é resolvido.
+function Pipeline:complete(phase, source, outcome, cache_verified, repair)
+    local item = self:member(phase, source)
+    if not item then return false end
+    if phase == "generate" then
+        self.running.generate = nil
+        self.locks:release(item.cache, item)
+        if not (self.batch and #self.batch > 0) then self.yield_cache = item.cache end
+        item.state = outcome == "success" and "generated" or outcome
+        item.done = true
+        return true
+    end
+    local group = self.group
+    group.open = group.open - 1
+    if repair then
+        assert(not item.repaired, "Fetch repair is bounded to one attempt")
+        item.state, item.individual, item.repaired = "pending", true, true
+    elseif outcome == "success" and cache_verified then
         self:enqueue(item)
     else
-        item.state = outcome == "success" and (phase == "generate" and "generated" or "failed") or outcome
+        item.state = outcome == "success" and "failed" or outcome
         item.done = true
+    end
+    if group.open == 0 then
+        self.running.fetch, self.group = nil, nil
+        self.locks:release(group.owner.cache, group.owner)
     end
     return true
 end
@@ -155,18 +214,34 @@ end
 -- the run ledger. Progress messages never trigger the persisted-cache check.
 function Pipeline:accept_terminal(ledger, event, verify_cache)
     local task = event.task_id and ledger.tasks[event.task_id]
-    local item = task and self.running[task.phase]
-    if not item or not task or task.entry ~= item.entry
-        or not outcomes.matches(event, ledger.run_id, task, task.phase)
-        or (task.phase == "fetch" and item.state ~= "fetching")
-        or (task.phase == "generate" and item.state ~= "generating") then return nil end
-    local verified = false
+    local item = task and self:member(task.phase, task.entry.source_path)
+    if not item or task.entry ~= item.entry
+        or not outcomes.matches(event, ledger.run_id, task, task.phase) then return nil end
+    local verified, repair = false, false
     if task.phase == "fetch" and event.outcome == "success" then
         verified = verify_cache(item.entry)
         if not verified then
             event.outcome, event.success, event.category = "failed", false, "rom"
             event.error = "Fetch finished without verified persisted cache data"
         end
+    elseif task.phase == "fetch" and event.outcome == "failed" and event.category == "batch" then
+        -- Lote com saída parcial: a evidência é o cache persistido deste caminho.
+        if verify_cache(item.entry) then
+            -- Pronto no cache. Só com a saída limpa do filho vale como download deste lote (a ROM não estava
+            -- no cache ao planejar); com saída suja/incerta conta apenas como cache, sem afirmar download novo.
+            verified = true
+            event.outcome, event.success, event.category, event.error = "success", true, nil, nil
+            event.cache_only = not event.exit_clean
+        elseif not item.repaired then
+            repair = true
+        else
+            event.category, event.error = "rom", "Batch fetch left no verified cache data for this ROM"
+        end
+    end
+    if repair then
+        task.outcome = "repaired"
+        self:complete("fetch", task.entry.source_path, "pending", false, true)
+        return task.entry, "repaired"
     end
     local entry = ledger:accept(event)
     if entry then self:complete(task.phase, entry.source_path, event.outcome, verified) end
@@ -177,7 +252,7 @@ end
 -- caller settles the shared locks with the confirmed termination result.
 function Pipeline:cancel(outcome)
     self.stopped, self.sealed = true, true
-    self.running, self.batch, self.ready = {}, nil, {}
+    self.running, self.batch, self.ready, self.group = {}, nil, {}, nil
     for _, item in ipairs(self.ordered) do
         if not item.done then item.state, item.done = outcome or "cancelled", true end
     end

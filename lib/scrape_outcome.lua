@@ -118,9 +118,11 @@ function M.finish(result, closed, cancelled)
         return "failed", category, "Child exited with status " .. result.exit_code
     end
     if result.skipped then return "skipped", "rom", "ROM not found or skipped" end
+    -- Lote (result.members = ROMs pedidas): todas precisam ter sido processadas.
+    local expected = result.members or 1
     if not result.positive or not result.processed
         or (result.aggregate and result.processed < 1)
-        or (not result.aggregate and result.processed ~= 1) then
+        or (not result.aggregate and result.processed ~= expected) then
         return "failed", "rom", "No verified result for requested work"
     end
     return "success"
@@ -160,6 +162,7 @@ function M.execute(request, phase, parser, strip, progress, cancelled)
     -- Untracked Tools imports can process several ROMs, without producing
     -- a per-ROM Classic success event. Tracked requests are always singular.
     result.aggregate = not request.run_id and not request.source_path and request.game == "none"
+    result.members = request.members
     if cancelled() then return {outcome="cancelled", category="cancelled", error="Operation cancelled"} end
     local root = request.rom_path
     if root and nativefs and not nativefs.getInfo(root) then
@@ -187,7 +190,8 @@ function M.execute(request, phase, parser, strip, progress, cancelled)
     if root and nativefs and not nativefs.getInfo(root) and outcome ~= "cancelled" then
         outcome, category, error = "failed", "infrastructure", "ROM storage unavailable: " .. root
     end
-    return {outcome = outcome, category = category, error = error, title = result.title}
+    return {outcome = outcome, category = category, error = error, title = result.title,
+        exit_code = result.exit_code, processed = result.processed}
 end
 
 return M

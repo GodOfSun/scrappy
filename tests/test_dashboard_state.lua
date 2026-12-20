@@ -28,7 +28,7 @@ local data = {}
 for k, v in pairs(base) do data[k] = v end
 data.status, data.mode = "stopping", "consumer"
 data.counts = {total = 10, cache_ready = 6, downloaded = 4, cache_hits = 2, generated = 5, consolidated = 3,
-    resumed = 1, completed = 4, failed = 1, skipped = 0, cancelled = 0, pending = 5, publishing = 2}
+    resumed = 1, completed = 4, failed = 1, skipped = 0, cancelled = 0, pending = 5, publishing = 2, fetch_batch = 3}
 data.recovery = {action = "resume", resumed = 1}
 local v2 = json.decode(DS.encode(data))
 assert(v2.status == "stopping" and v2.mode == "consumer")

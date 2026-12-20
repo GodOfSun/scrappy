@@ -83,4 +83,12 @@ assert(not Progress.lines(Progress.counts({})).output:find("Publishing", 1, true
 -- Parada durante a cópia: a fila continua visível ao lado de "Stopping safely".
 assert(Progress.lines(c, "stopping").outcome:find("Stopping safely", 1, true))
 
+-- Lote de fetch: aparece na linha do cache só enquanto houver mais de uma ROM no processo.
+c = Progress.counts({})
+c.fetch_batch = 5
+lines = Progress.lines(c)
+assert(lines.cache:find("| Fetch batch: 5", 1, true), lines.cache)
+assert(#lines.cache < 80, "linha curta em 640x480")
+assert(not Progress.lines(Progress.counts({})).cache:find("Fetch batch", 1, true))
+
 print("test_scrape_progress: OK")

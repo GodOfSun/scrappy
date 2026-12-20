@@ -239,3 +239,10 @@ Previstos (criados só quando o usuário executar os passos de `tests/async_publ
 - `/mnt/sdcard/scrappy-workspace-tests/probe-ayi4sup2/` (20/12/2026): saída da sonda 2.3 (cópias privadas de cache atari2600 e segacd; ROMs reais só leitura). Pode ser apagada. `config.ini` original restaurado antes da sonda (`responsiveness_bench.sh restore`).
 - `/mnt/sdcard/scrappy-ui-bench/async-smoke-{serial,overlap,classic}/` (20/12/2026): smoke 3.3 (romPath=/mnt/sdcard/Roms, catálogo isolado em cada pasta). `config.ini` alterado por `ui_bench.sh prep`; `responsiveness_bench.sh restore`/`config.ini.orig` em `scrappy-ui-bench` ao fim (app fechado).
 - `config.ini` do app limpo em 20/12/2026 (sem cataloguePath/romPath/pipelineOverlap; consumer, lote 25). Cópia anterior em `/mnt/sdcard/scrappy-ui-bench/config.ini.pre-clean-20261220`. Os `config.ini.orig` de scrappy-ui-bench/scrappy-resp-bench são de 19/12 (lote 5/10) e não representam a config do usuário.
+
+## optimize-batched-rom-fetch (20/12/2026)
+- `/mnt/sdcard/scrappy-batched-fetch-tests/probe-k0avt6kn/` — sonda 1.2 offline (fixtures sintéticos e caches privados; ROMs reais intactas). Pode ser apagada depois do trace.
+- `/tmp/bf-probe.out` — saída da sonda; `scripts/batched_fetch_probe.py` copiado para `<app>/scripts/` (build de teste).
+- `/mnt/sdcard/scrappy-batched-fetch-tests/probe-dtfb5el3/` (20/12/2026): sonda 1.2/2.3 com o código do produto; substitui o probe-k0avt6kn (apagado). `/tmp/scrappy-bf.tar`: pacote do build de teste (extraído em `<app>`).
+- `/mnt/sdcard/scrappy-batched-fetch-tests/{providers-rg627umc,sweep-igdb-r04fgivf,sweep-thegamesdb-qcwotk4v,sweep-screenscraper-zj_kcgkm}/` (20/12/2026): 1.3 e 4.2 com rede real (caches frios isolados + report.json; credenciais removidas). ~167 MB, apagar depois do trace. `/tmp/bf-*.out|pid`: logs das varreduras.
+- `/mnt/sdcard/scrappy-batched-fetch-tests/{config.ini.bak-20261220,skyscraper_config.ini.bak-20261220}`: backups para restaurar (cacheFolder, scraperModule, chaves do teste). Caches isolados `app-cache-size*` e `/mnt/sdcard/scrappy-resp-bench/bf-app-*`: 4.2 com o app.

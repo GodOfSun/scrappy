@@ -60,6 +60,10 @@ function M.lines(c, status)
             c.cache_ready, work, c.downloaded, c.cache_hits),
         output = string.format("Generated: %d | Consolidated: %d", c.generated, c.consolidated),
     }
+    -- Lote de fetch em andamento (ROMs num mesmo processo do motor).
+    if (c.fetch_batch or 0) > 0 then
+        lines.cache = lines.cache .. string.format(" | Fetch batch: %d", c.fetch_batch)
+    end
     -- Cópias aguardando o publicador (enfileiradas ou em andamento).
     if (c.publishing or 0) > 0 then
         lines.output = lines.output .. string.format(" | Publishing: %d", c.publishing)

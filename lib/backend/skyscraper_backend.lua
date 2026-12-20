@@ -2,6 +2,7 @@ require("globals")
 local parser = require("lib.parser")
 local paths = require("lib.rom_paths")
 local outcomes = require("lib.scrape_outcome")
+local FetchBatch = require("lib.fetch_batch")
 local log = require("lib.log")
 local channels = require("lib.backend.channels")
 local utils = require("helpers.utils")
@@ -50,6 +51,43 @@ local function execute(request)
     return result
 end
 
+-- Fetch em lote: UM processo com todos os nomes como posicionais literais. Os
+-- eventos terminais por ROM só saem depois do término do filho; a
+-- reconciliação exata (cache persistido por caminho) fica com o escalonador.
+local function execute_batch(input, files)
+    local requests = {}
+    for index, filename in ipairs(files) do
+        local request = {}
+        for k, v in pairs(input) do request[k] = v end
+        request.filename, request.index, request.total_games = filename, index, #files
+        request.task_id = input.include_file .. ":" .. index
+        request.source_path = paths.source(input.rom_path, filename)
+        requests[index] = request
+    end
+    local run = {}
+    for k, v in pairs(input) do run[k] = v end
+    if input.isolate and slot then run.workspace = Workspace.slot_dir(input.isolate, slot) end
+    run.command = input.command .. " " .. FetchBatch.positionals(input.rom_path, files)
+    run.members, run.source_path, run.filename, run.task_id = #files, nil, nil, input.include_file
+    log.write(string.format("[fetch] Fetch batch started: %d ROMs (%s)", #files, tostring(input.platform)), "skyscraper")
+    emit({kind = "progress", run_id = input.run_id, phase = "fetch",
+        log = string.format("[fetch] Fetch batch started: %d ROMs", #files)})
+    local result
+    if input.run_id and blocked_run == input.run_id then
+        result = {outcome = "pending", category = "pending", error = "Run stopped before this ROM"}
+    else
+        result = execute(run)
+    end
+    local events, stop = FetchBatch.events(requests, result)
+    for _, event in ipairs(events) do emit(event) end
+    if stop then blocked_run = input.run_id end
+    log.write(string.format("[fetch] Fetch batch finished: %d ROMs (%s, %s)", #files, tostring(input.platform),
+        tostring(result.outcome)), "skyscraper")
+    emit({kind = "phase_finished", phase = "fetch", run_id = input.run_id,
+        task_id = input.include_file, include_file = input.include_file,
+        log = string.format("[fetch] Fetch batch finished: %d ROMs", #files)})
+end
+
 while true do
     local input = channels.SKYSCRAPER_INPUT:demand()
     if input.exit then break end
@@ -63,6 +101,11 @@ while true do
         emit({kind = "progress", run_id = input.run_id, phase = "fetch",
             log = "[fetch] Starting platform " .. tostring(input.platform), platform_started = input.platform})
         local files = input.filenames or {input.game}
+        if input.batch and input.filenames and input.run_id and #files > 1 then
+            execute_batch(input, files)
+            if input.include_file then os.remove(input.include_file) end
+            goto next_input
+        end
         local stop
         for index, filename in ipairs(files) do
             local request = {}
@@ -106,4 +149,5 @@ while true do
             task_id = input.include_file, include_file = input.include_file,
             log = "[fetch] Platform " .. tostring(input.platform) .. " completed"})
     end
+    ::next_input::
 end

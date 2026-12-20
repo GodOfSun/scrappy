@@ -559,7 +559,14 @@ local function append_enabled_media_flags(flags)
     end
 end
 
-function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id)
+-- Provedor efetivo do fetch desta plataforma (o mesmo que fetch_artwork usa).
+function skyscraper.fetch_provider(platform)
+    return get_default_module_for(platform)
+end
+
+-- batch (opcional): o fetch roda um único processo com todos os `filenames`
+-- como argumentos posicionais literais (tests/batched_fetch_trace.md).
+function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id, batch)
     local flags = {"unattend"}
     if not refresh then
         table.insert(flags, "onlymissing")
@@ -581,7 +588,7 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
     })
     skyscraper.run(command, input_folder, platform, "update", nil, {
         rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id,
-        provider = provider
+        provider = provider, batch = batch == true or nil
     })
 end
 

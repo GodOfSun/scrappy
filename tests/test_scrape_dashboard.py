@@ -62,6 +62,7 @@ class NormalizeStateTest(unittest.TestCase):
         self.assertEqual(state["mode"], "consumer")
         self.assertEqual(state["counts"], raw["counts"])
         self.assertEqual(state["counts"]["publishing"], 2, "copies waiting for the publisher are reported")
+        self.assertEqual(state["counts"]["fetch_batch"], 3, "ROMs in the active fetch batch are reported")
         self.assertEqual(state["recovery"], {"action": "resume", "resumed": 1})
         counts = state["counts"]
         self.assertEqual(rom_sum(counts), counts["total"])

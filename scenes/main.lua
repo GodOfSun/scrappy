@@ -246,6 +246,7 @@ local cache_locks = CacheLock.new()
 local run_sequence = 0
 
 local ConsolidationBatch = require("lib.consolidation_batch")
+local FetchBatch = require("lib.fetch_batch")
 local PublicationControl = require("lib.publication_control")
 local publication_job = require("lib.publication_job")
 local consolidation_work = require("lib.consolidation_work")
@@ -300,6 +301,7 @@ local function progress_counts()
     if not state.ledger then return nil end
     local c = Progress.counts(state.ledger.entries, state.consolidation and state.consolidation.results)
     c.publishing = state.consolidation and state.consolidation:queue_depth() or 0
+    c.fetch_batch = (state.pipeline and state.pipeline.group and state.pipeline.group.open > 1) and state.pipeline.group.open or 0
     return c
 end
 
@@ -965,6 +967,12 @@ local function install_plan(run, result)
     state.ledger = result.ledger
     state.pipeline = result.pipeline
     state.pipeline_fetch_id = nil
+    if state.pipeline then
+        -- Fetch em lote: opt-in; só ROMs do mesmo cache, diretório, plataforma, refresh e provedor habilitado.
+        local fetch_settings = run.settings.fetch_batch
+        state.pipeline:set_fetch_batch(fetch_settings and fetch_settings.size or 1,
+            FetchBatch.compatible(fetch_settings, skyscraper.fetch_provider))
+    end
     game_file_map = plan.map
     state.tasks = plan.tasks
     state.failed_tasks = plan.failed
@@ -1510,7 +1518,15 @@ local function pump_pipeline()
     if not phase then return end
     if phase == "generate" and state.consolidation then state.consolidation:reserve(entry.source_path) end
     state.fetch_phase = phase == "fetch"
-    local include_file, err = rom_paths.create_include({entry.filename})
+    -- Fetch: o grupo ativo (1 ROM, ou várias em lote); geração: sempre uma.
+    local members = {entry}
+    if phase == "fetch" and pipeline.group then
+        members = {}
+        for _, item in ipairs(pipeline.group.items) do members[#members + 1] = item.entry end
+    end
+    local names = {}
+    for i, member in ipairs(members) do names[i] = member.filename end
+    local include_file, err = rom_paths.create_include(names)
     if not include_file then
         halt_scraping(tostring(err))
         return
@@ -1520,10 +1536,12 @@ local function pump_pipeline()
     if phase == "fetch" then
         state.pipeline_fetch_id = include_file
         state.pending_platforms = 1
-        state.ledger:register(entry, phase, include_file .. ":1")
-        checkpoint_phase(entry.source_path, "fetching")
+        for i, member in ipairs(members) do
+            state.ledger:register(member, phase, include_file .. ":" .. i)
+            checkpoint_phase(member.source_path, "fetching")
+        end
         skyscraper.fetch_artwork(entry.platform_path, entry.input_folder, entry.platform, nil,
-            include_file, entry.refresh, {entry.filename}, state.run_id)
+            include_file, entry.refresh, names, state.run_id, #names > 1)
     else
         state.ledger:register(entry, phase, include_file)
         checkpoint_phase(entry.source_path, "generating")
@@ -1541,9 +1559,9 @@ local function update_state(t)
         return
     end
     if t.kind == "terminal" and t.run_id then
-        local entry
+        local entry, action
         if state.pipeline then
-            entry = state.pipeline:accept_terminal(state.ledger, t, verify_pipeline_cache)
+            entry, action = state.pipeline:accept_terminal(state.ledger, t, verify_pipeline_cache)
         else
             entry = state.ledger and state.ledger:accept(t)
         end
@@ -1551,10 +1569,19 @@ local function update_state(t)
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
         end
+        if action == "repaired" then
+            -- ROM de um lote sem cache verificado: volta uma vez ao caminho individual.
+            log.write("Batch fetch left no verified cache for " .. entry.source_path .. "; retrying individually")
+            state.progress_dirty = true
+            return
+        end
         -- Contadores por fase: só eventos terminais correlacionados (no
         -- Consumer, o fetch já foi rebaixado se o cache não foi verificado).
         if t.outcome == "success" then
-            if t.phase == "fetch" then entry.downloaded = true else entry.generated = true end
+            if t.phase == "fetch" then
+                -- cache_only: pronto no cache após um lote parcial, sem afirmar download novo.
+                if t.cache_only then entry.cache_hit = true else entry.downloaded = true end
+            else entry.generated = true end
         elseif t.phase == "generate" and state.consolidation then
             state.consolidation:release(entry.source_path)
         end

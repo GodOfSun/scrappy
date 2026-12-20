@@ -4,6 +4,7 @@
 -- existentes preservados. Consumer é opt-in e sempre roda com um produtor e
 -- um consumidor; concurrentGeneration só vale para Classic e nunca é
 -- reinterpretado como limite do Consumer.
+local FetchBatch = require("lib.fetch_batch")
 local M = {}
 
 M.MODES = {"classic", "consumer"}
@@ -56,7 +57,11 @@ function M.load(read)
     if not queue or queue < batch then queue = math.max(M.QUEUE_DEFAULT, batch) end
     local concurrency = integer(read("concurrentGeneration")) or M.CONCURRENCY_DEFAULT
     concurrency = math.max(1, math.min(M.CONCURRENCY_MAX, concurrency))
+    -- Fetch em lote: independente do lote de publicação; padrão 1 (individual).
+    local fetch_batch, fetch_warnings = FetchBatch.load(read)
+    for _, warning in ipairs(fetch_warnings) do warnings[#warnings + 1] = warning end
     return {
+        fetch_batch = fetch_batch,
         mode = mode,
         batch = batch,
         queue = queue,
