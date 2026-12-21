@@ -75,7 +75,9 @@ function M.observe(result, line, title, err, skipped, kind)
     end
     if not err and kind ~= "game" then
         local lower = line:lower()
-        if provider_auth(lower) or rate_limited(lower) then err = line end
+        -- Generation reads cached game descriptions, which can contain words
+        -- such as "forbidden" or "access denied" without a provider error.
+        if result.phase == "fetch" and (provider_auth(lower) or rate_limited(lower)) then err = line end
         for _, pattern in ipairs({"input/output error", "read-only file system", "no space left",
             "permission denied", "connection timed out", "connection refused", "network disconnected",
             "server response status", "rate limit exceeded", "no entries to scrape"}) do

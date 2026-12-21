@@ -17,6 +17,8 @@ local found = "Game 'Same Title' found! :)"
 local summary = "Successfully processed games: 1"
 local ok = "__SCRAPPY_CHILD_EXIT__=0"
 assert(result({found, summary, ok}) == "success")
+assert(result({found, "Description: the forbidden city denies access to visitors", summary, ok}) == "success")
+assert(result({found, "The player reaches a rate limit in the story", summary, ok}) == "success")
 assert(result({found, summary, "__SCRAPPY_CHILD_EXIT__=1"}) == "failed")
 assert(result({found, ok}) == "failed")
 assert(result({"Processing 'Same Title'", summary, ok}) == "failed")
