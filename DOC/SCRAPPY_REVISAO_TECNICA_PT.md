@@ -106,6 +106,7 @@ Após uma interrupção, fases em voo são tratadas como incompletas. Revalida-s
 | `pipelineQueueCapacity` | `50`      | Capacidade efetiva não inferior ao lote                                                     |
 | `pipelineBatchTarget`   | `25`      | Inteiro válido entre 1 e 50; valor inválido volta ao padrão; UI oferece opções predefinidas |
 | `pipelineOverlap`       | `0`       | 1 habilita overlap experimental entre caches distintos; não elimina riscos globais do motor |
+| `pipelineProducers`     | `1`       | 1–2 produtores de fetch (opt-in). 2 exige `pipelineOverlap=1`, isolamento de workspace do motor e todo provedor em `pipelineProducerProviders`; senão fica em 1 e o log explica. Só caches distintos; ganho ainda não demonstrado (`tests/parallel_producers_trace.md`) |
 | `resumeJobs`            | `1`       | Oferece retomada compatível; 0 inicia novo job                                              |
 | `concurrentGeneration`  | `3`       | Controle legado somente Classic; Consumer usa um produtor/consumidor                        |
 

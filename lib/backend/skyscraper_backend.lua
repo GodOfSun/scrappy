@@ -10,17 +10,35 @@ local wifi = require("helpers.wifi")
 local socket = require("socket")
 local user_config = require("helpers.config").user_config
 
--- Identidade do slot (argumento da thread) e área privada do motor, se pedida.
-local slot = ...
+-- Identidade do slot de workspace e número do produtor (argumentos da thread).
+-- O produtor 1 usa o canal histórico; o 2 (opt-in) tem entrada própria.
+local slot, worker = ...
+worker = worker or 1
+local input_channel = channels.fetch_inputs[worker] or channels.SKYSCRAPER_INPUT
 local Workspace = require("lib.engine_workspace")
 local blocked_run
-local function emit(event) channels.SKYSCRAPER_OUTPUT:push(event) end
+-- Todo evento de uma reivindicação leva o worker e a tentativa (claim) que o escalonador
+-- atribuiu; ele só aceita o terminal que bate com o grupo ativo daquele slot.
+local current_claim
+local function emit(event)
+    if current_claim and event.run_id and event.run_id == current_claim.run_id then
+        event.worker, event.claim = worker, current_claim.claim
+    end
+    channels.SKYSCRAPER_OUTPUT:push(event)
+end
+-- Falha que para a execução: avisa os outros produtores (sinal persistente, escopado pela execução).
+local function stop_siblings(run_id, reason)
+    if run_id then channels.FETCH_STOP:push({run_id = run_id, worker = worker, reason = reason}) end
+end
 local function execute(request)
     local cancelled = false
     local function is_cancelled()
         local abort = channels.SKYSCRAPER_ABORT
         local signal = abort.peek and abort:peek() or abort:pop()
         if signal and (signal == true or signal.abort) then cancelled = true end
+        -- Parada de outro produtor nesta execução (não consome o sinal).
+        local stop = request.run_id and channels.FETCH_STOP.peek and channels.FETCH_STOP:peek()
+        if stop and stop.run_id == request.run_id and stop.worker ~= worker then cancelled = true end
         return cancelled
     end
     local result = outcomes.retry(function()
@@ -80,7 +98,7 @@ local function execute_batch(input, files)
     end
     local events, stop = FetchBatch.events(requests, result)
     for _, event in ipairs(events) do emit(event) end
-    if stop then blocked_run = input.run_id end
+    if stop then blocked_run = input.run_id; stop_siblings(input.run_id, result.category) end
     log.write(string.format("[fetch] Fetch batch finished: %d ROMs (%s, %s)", #files, tostring(input.platform),
         tostring(result.outcome)), "skyscraper")
     emit({kind = "phase_finished", phase = "fetch", run_id = input.run_id,
@@ -89,8 +107,9 @@ local function execute_batch(input, files)
 end
 
 while true do
-    local input = channels.SKYSCRAPER_INPUT:demand()
+    local input = input_channel:demand()
     if input.exit then break end
+    current_claim = input.run_id and input.claim and {run_id = input.run_id, claim = input.claim} or nil
     if input.version then
         local output = io.popen("nice -n 19 " .. input.command .. " 2>&1")
         if output then
@@ -142,6 +161,7 @@ while true do
                 or result.category == "transient" or result.outcome == "cancelled" then
                 stop = true
                 blocked_run = input.run_id
+                stop_siblings(input.run_id, result.category)
             end
         end
         if input.include_file then os.remove(input.include_file) end

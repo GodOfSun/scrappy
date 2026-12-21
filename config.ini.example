@@ -13,6 +13,17 @@ pipelineBatchTarget=25
 ; Consumer only: 1 lets one fetch and one generation overlap on distinct
 ; actual caches (same cache always alternates). Off until device validation.
 pipelineOverlap=0
+; Consumer only: fetch producers (1-2, default 1). 2 is opt-in and only takes
+; effect with pipelineOverlap=1, engine workspace isolation on (engineWorkspaces
+; is not 0) and every provider listed below; otherwise Scrappy stays at 1 and
+; logs why. Producers work on distinct actual caches only (same cache stays serial).
+pipelineProducers=1
+; Providers you authorize for two simultaneous fetches (check each service's
+; limits first; nothing is inferred from one provider to another).
+;pipelineProducerProviders=thegamesdb
+; 1 lets two producers also use fetch batches > 1 when measured free memory
+; allows it; otherwise the batch is reduced to 1 with a log line (default 0).
+;pipelineProducerBatches=0
 ; 1 (default) offers to resume an interrupted compatible job; 0 always starts fresh
 resumeJobs=1
 ; 1 logs "Timing:" lines (preparation phases, first frame, longest UI gap,

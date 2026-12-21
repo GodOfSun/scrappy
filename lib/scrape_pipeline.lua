@@ -1,8 +1,19 @@
 -- Producer/consumer coordinator. Only the coordinator admits engine work.
+--
+-- Topologia: N produtores (fetch, 1..2; padrão 1), um consumidor (geração) e um
+-- publicador (fora daqui). Cada produtor é um "slot" que detém no máximo uma
+-- reivindicação (claim) imutável: um grupo homogêneo de ROMs do mesmo cache, com
+-- um único dono do lock físico até o término confirmado do filho e a
+-- reconciliação de todos os membros. A fila de prontos reserva uma vaga por ROM
+-- pendente de cada claim, então ready + reservadas <= capacidade sempre.
 local Pipeline = {}
 Pipeline.__index = Pipeline
 local outcomes = require("lib.scrape_outcome")
 local CacheLock = require("lib.cache_lock")
+
+-- Candidatos pendentes examinados por admissão (varredura determinística e
+-- limitada): impede que milhares de ROMs de um cache ocupado atrasem os demais.
+Pipeline.SCAN_LIMIT = 1024
 
 local function positive_integer(value, default)
     value = tonumber(value) or default
@@ -12,13 +23,26 @@ end
 
 -- cache identifies the actual platform cache (lib.cache_lock key). locks is
 -- shared with every other Scrappy engine launch and outlives this run.
--- overlap allows one fetch and one generation at once, only on distinct caches;
+-- overlap allows fetch and generation at once, only on distinct caches;
 -- without it the scheduler stays serial (one engine process at a time).
 function Pipeline.new(capacity, target, locks, overlap)
     return setmetatable({capacity = positive_integer(capacity, 50),
         target = positive_integer(target, 25), items = {}, ordered = {}, ready = {},
         running = {}, batch = nil, sealed = false, stopped = false, overlap = overlap == true,
-        yield_cache = nil, locks = locks or CacheLock.new(), fetch_size = 1, group = nil}, Pipeline)
+        yield_cache = nil, locks = locks or CacheLock.new(), fetch_size = 1, group = nil,
+        producers = 1, groups = {}, claims = 0}, Pipeline)
+end
+
+-- Pool de produtores. count só vale com overlap (senão o escalonador é serial).
+-- opts.authorized(entry) -> bool: o provedor da ROM está autorizado a ter dois
+-- fetches simultâneos (ausente = autorizado; o plano de configuração já filtra).
+-- opts.provider(entry) -> nome do provedor efetivo (só diagnóstico).
+function Pipeline:set_producers(count, opts)
+    count = positive_integer(count, 1)
+    assert(count <= 2, "Producer pool is limited to two")
+    self.producers = self.overlap and count or 1
+    self.authorized = opts and opts.authorized
+    self.provider_of = opts and opts.provider
 end
 
 -- Fetch em lote (opt-in). size > 1 permite um processo do motor para vários
@@ -29,9 +53,40 @@ function Pipeline:set_fetch_batch(size, eligible)
     self.fetch_eligible = eligible
 end
 
--- Vagas da fila de prontos já reservadas pelos membros do fetch em andamento.
+-- Vagas da fila de prontos já reservadas pelos membros dos fetches em andamento.
 function Pipeline:reserved()
-    return self.group and self.group.open or 0
+    local total = 0
+    for _, group in pairs(self.groups) do total = total + group.open end
+    return total
+end
+
+-- Visão do slot de menor número (compatibilidade com o produtor único): o
+-- grupo e o item dono do fetch mais antigo. Com dois produtores, use groups.
+local function sync_primary(self)
+    local first
+    for slot = 1, self.producers do
+        if self.groups[slot] then first = self.groups[slot]; break end
+    end
+    self.group, self.running.fetch = first, first and first.owner or nil
+end
+
+-- Reivindicações ativas, em ordem de slot (UI e diagnóstico).
+function Pipeline:active_fetches()
+    local list = {}
+    for slot = 1, self.producers do
+        if self.groups[slot] then list[#list + 1] = self.groups[slot] end
+    end
+    return list
+end
+
+function Pipeline:fetch_count()
+    local n = 0
+    for _ in pairs(self.groups) do n = n + 1 end
+    return n
+end
+
+local function busy(self)
+    return self.running.generate ~= nil or next(self.groups) ~= nil
 end
 
 function Pipeline:add(entry, cache, cached)
@@ -54,7 +109,7 @@ function Pipeline:producer_finished()
 end
 
 function Pipeline:finished()
-    if not self.sealed or next(self.running) then return false end
+    if not self.sealed or busy(self) then return false end
     for _, item in ipairs(self.ordered) do if not item.done then return false end end
     return true
 end
@@ -109,44 +164,82 @@ function Pipeline:next_generation()
     return item
 end
 
-function Pipeline:next_fetch()
-    if #self.ready >= self.capacity then return nil end
+-- Um segundo fetch simultâneo só entra se o candidato e todo fetch ativo
+-- estiverem autorizados a rodar em paralelo (cota do serviço: decisão do usuário).
+local function concurrent_ok(self, item)
+    if not self.authorized then return true end
+    if not self.authorized(item.entry) then return false end
+    for _, group in pairs(self.groups) do
+        if not self.authorized(group.owner.entry) then return false end
+    end
+    return true
+end
+
+-- Escolhe o primeiro candidato elegível na ordem do plano. Com um produtor, o
+-- primeiro pendente bloqueado (lock ou lote selecionado do mesmo cache) mantém a
+-- espera de sempre. Com vários, um cache ocupado é pulado: o candidato mais
+-- antigo e elegível entra, e o bloqueado volta a ser o primeiro quando liberar.
+function Pipeline:next_fetch(slot)
+    slot = slot or 1
+    local reserved = self:reserved()
+    if #self.ready + reserved >= self.capacity then return nil end
+    local multi = self.producers > 1
+    local examined = 0
     for _, item in ipairs(self.ordered) do
         if item.state == "pending" and not item.done then
+            examined = examined + 1
+            if multi and examined > Pipeline.SCAN_LIMIT then return nil end
+            local blocked = false
             -- A selected batch keeps its cache; the producer waits for it to drain.
-            if self.batch and self.batch[1] and self.batch[1].cache == item.cache then return nil end
-            if not self.locks:acquire(item.cache, item) then return nil end
-            if item.cache == self.yield_cache then self.yield_cache = nil end
-            item.state = "fetching"
-            self.running.fetch = item
-            local group = {owner = item, items = {item}, open = 1}
-            self.group = group
-            if self.fetch_size > 1 and self.fetch_eligible and not item.individual
-                and self.fetch_eligible(item.entry, item.entry) then
-                -- Contíguo e determinístico: só itens pendentes do mesmo cache, na ordem do plano,
-                -- cada membro reservando a própria vaga da fila de prontos.
-                local room = math.min(self.fetch_size, self.capacity - #self.ready)
-                for _, other in ipairs(self.ordered) do
-                    if #group.items >= room then break end
-                    if other ~= item and other.state == "pending" and not other.done and not other.cached
-                        and other.cache == item.cache then
-                        if other.individual or not self.fetch_eligible(other.entry, item.entry) then break end
-                        other.state = "fetching"
-                        group.items[#group.items + 1] = other
-                        group.open = group.open + 1
+            if self.batch and self.batch[1] and self.batch[1].cache == item.cache then blocked = true end
+            if not blocked and multi and next(self.groups) and not concurrent_ok(self, item) then blocked = true end
+            if not blocked and not self.locks:acquire(item.cache, item) then blocked = true end
+            if blocked and not multi then return nil end
+            if not blocked then
+                if item.cache == self.yield_cache then self.yield_cache = nil end
+                self.claims = self.claims + 1
+                local group = {owner = item, items = {item}, open = 1, slot = slot, attempt = self.claims,
+                    provider = self.provider_of and self.provider_of(item.entry) or nil}
+                item.state, item.group = "fetching", group
+                if self.fetch_size > 1 and self.fetch_eligible and not item.individual
+                    and self.fetch_eligible(item.entry, item.entry) then
+                    -- Contíguo e determinístico: só itens pendentes do mesmo cache, na ordem do plano,
+                    -- cada membro reservando a própria vaga da fila de prontos (de todos os claims).
+                    local room = math.min(self.fetch_size, self.capacity - #self.ready - reserved)
+                    for _, other in ipairs(self.ordered) do
+                        if #group.items >= room then break end
+                        if other ~= item and other.state == "pending" and not other.done and not other.cached
+                            and other.cache == item.cache then
+                            if other.individual or not self.fetch_eligible(other.entry, item.entry) then break end
+                            other.state, other.group = "fetching", group
+                            group.items[#group.items + 1] = other
+                            group.open = group.open + 1
+                        end
                     end
                 end
+                self.groups[slot] = group
+                sync_primary(self)
+                return item
             end
-            return item
         end
     end
 end
 
+-- Primeiro slot livre (sem claim) que o chamador também pode usar agora.
+-- allow: nil (qualquer), true (qualquer) ou tabela {[slot] = true}.
+function Pipeline:free_slot(allow)
+    for slot = 1, self.producers do
+        if not self.groups[slot] and (allow == nil or allow == true or allow[slot]) then return slot end
+    end
+end
+
 -- Returns at most one launch per call; call again for the other phase.
--- allow (optional) lists the phases the caller can launch now.
+-- allow (optional) lists the phases the caller can launch now; allow.fetch pode
+-- ser booleano ou o conjunto de slots de produtor ociosos. Devolve a fase, a ROM
+-- (o primeiro membro, no fetch) e, no fetch, o slot do produtor.
 function Pipeline:next(allow)
     if self.stopped or not self.sealed then return nil end
-    if not self.overlap and next(self.running) then return nil end
+    if not self.overlap and busy(self) then return nil end
     -- Admit verified cached inputs without remote traffic, up to capacity.
     for _, item in ipairs(self.ordered) do
         if #self.ready + self:reserved() >= self.capacity then break end
@@ -158,29 +251,30 @@ function Pipeline:next(allow)
         -- Serial mode waits for a selected batch rather than fetching instead.
         if not self.overlap and self.batch then return nil end
     end
-    if not self.running.fetch and (not allow or allow.fetch) then
-        local item = self:next_fetch()
-        if item then return "fetch", item.entry end
+    local want = allow == nil and true or allow.fetch
+    local slot = want and self:free_slot(want)
+    if slot then
+        local item = self:next_fetch(slot)
+        if item then return "fetch", item.entry, slot end
     end
 end
 
 -- Membro ativo de uma fase pelo caminho de origem (nil se não estiver ativo).
 function Pipeline:member(phase, source)
+    local item = self.items[source]
     if phase == "fetch" then
-        if not self.group then return nil end
-        for _, item in ipairs(self.group.items) do
-            if item.entry.source_path == source and item.state == "fetching" then return item end
-        end
+        if item and item.state == "fetching" and item.group then return item end
         return nil
     end
-    local item = self.running.generate
-    if item and item.entry.source_path == source and item.state == "generating" then return item end
+    local gen = self.running.generate
+    if gen and gen.entry.source_path == source and gen.state == "generating" then return gen end
 end
 
 -- Call ONLY for a correlated terminal event after process close. Fetch success
 -- must also be backed by verified usable persisted cache data. repair devolve
 -- a ROM de um lote ao caminho individual (uma única vez, sem sucesso inventado).
--- O cache só é liberado quando o último membro do grupo é resolvido.
+-- O cache só é liberado quando o último membro do grupo é resolvido; resultados
+-- de um claim nunca mexem no lock, na reserva ou nos membros de outro.
 function Pipeline:complete(phase, source, outcome, cache_verified, repair)
     local item = self:member(phase, source)
     if not item then return false end
@@ -192,7 +286,8 @@ function Pipeline:complete(phase, source, outcome, cache_verified, repair)
         item.done = true
         return true
     end
-    local group = self.group
+    local group = item.group
+    item.group = nil
     group.open = group.open - 1
     if repair then
         assert(not item.repaired, "Fetch repair is bounded to one attempt")
@@ -204,7 +299,8 @@ function Pipeline:complete(phase, source, outcome, cache_verified, repair)
         item.done = true
     end
     if group.open == 0 then
-        self.running.fetch, self.group = nil, nil
+        self.groups[group.slot] = nil
+        sync_primary(self)
         self.locks:release(group.owner.cache, group.owner)
     end
     return true
@@ -212,11 +308,19 @@ end
 
 -- Accept only terminal events matching both the active engine request and
 -- the run ledger. Progress messages never trigger the persisted-cache check.
+-- Com vários produtores o evento também precisa trazer o worker e a tentativa
+-- (claim) do grupo que o originou; com um produtor, se trouxer, têm de bater.
 function Pipeline:accept_terminal(ledger, event, verify_cache)
     local task = event.task_id and ledger.tasks[event.task_id]
     local item = task and self:member(task.phase, task.entry.source_path)
     if not item or task.entry ~= item.entry
         or not outcomes.matches(event, ledger.run_id, task, task.phase) then return nil end
+    if task.phase == "fetch" then
+        local group = item.group
+        if self.producers > 1 and (event.worker == nil or event.claim == nil) then return nil end
+        if (event.worker ~= nil and event.worker ~= group.slot)
+            or (event.claim ~= nil and event.claim ~= group.attempt) then return nil end
+    end
     local verified, repair = false, false
     if task.phase == "fetch" and event.outcome == "success" then
         verified = verify_cache(item.entry)
@@ -248,13 +352,13 @@ function Pipeline:accept_terminal(ledger, event, verify_cache)
     return entry
 end
 
--- The active child may still be running: its cache stays owned until the
+-- The active children may still be running: their caches stay owned until the
 -- caller settles the shared locks with the confirmed termination result.
 function Pipeline:cancel(outcome)
     self.stopped, self.sealed = true, true
-    self.running, self.batch, self.ready, self.group = {}, nil, {}, nil
+    self.running, self.batch, self.ready, self.group, self.groups = {}, nil, {}, nil, {}
     for _, item in ipairs(self.ordered) do
-        if not item.done then item.state, item.done = outcome or "cancelled", true end
+        if not item.done then item.state, item.done, item.group = outcome or "cancelled", true, nil end
     end
 end
 

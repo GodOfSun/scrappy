@@ -91,4 +91,16 @@ assert(lines.cache:find("| Fetch batch: 5", 1, true), lines.cache)
 assert(#lines.cache < 80, "linha curta em 640x480")
 assert(not Progress.lines(Progress.counts({})).cache:find("Fetch batch", 1, true))
 
+-- Pool de produtores: só aparece com mais de um; um produtor mantém a linha de sempre.
+c = Progress.counts({})
+c.producers_active, c.producers = 1, 1
+assert(not Progress.lines(c).cache:find("Fetches", 1, true), "um produtor não muda a UI")
+c.producers_active, c.producers, c.fetch_batch = 2, 2, 5
+lines = Progress.lines(c)
+assert(lines.cache:find("| Fetch batch: 5 | Fetches: 2/2", 1, true), lines.cache)
+assert(#lines.cache < 90, "linha curta em 640x480")
+c.producers_active = 0
+assert(Progress.lines(c).cache:find("Fetches: 0/2", 1, true), "produtores ociosos continuam visíveis")
+assert(Progress.fraction(Progress.counts({})) == 0, "contagem de produtores não afeta a conclusão")
+
 print("test_scrape_progress: OK")

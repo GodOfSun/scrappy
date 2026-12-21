@@ -94,6 +94,7 @@ A resume treats in-flight work as incomplete until reconciled. Source attributes
 | `pipelineQueueCapacity` | 50 | Effective capacity cannot be smaller than the batch |
 | `pipelineBatchTarget` | 25 | Integer 1–50; invalid values restore default; UI provides preset options |
 | `pipelineOverlap` | 0 | 1 permits optional cross-cache overlap, subject to exclusions |
+| `pipelineProducers` | 1 | 1–2 fetch producers (opt-in). 2 needs `pipelineOverlap=1`, engine workspace isolation and every provider listed in `pipelineProducerProviders`; otherwise it stays 1 and the log says why. Distinct caches only; no benefit demonstrated yet (see `tests/parallel_producers_trace.md`) |
 | `resumeJobs` | 1 | Offer compatible resume; 0 starts a fresh job |
 | `concurrentGeneration` | 3 | Existing Classic setting; not used to multiply Consumer workers |
 

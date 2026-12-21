@@ -73,6 +73,7 @@ local pushed = {fetch = {}, generate = {}}
 local function channel(list) return {push = function(_, v) list[#list + 1] = v end, clear = function() end} end
 package.loaded["lib.backend.channels"] = {SKYSCRAPER_INPUT = channel(pushed.fetch),
     SKYSCRAPER_GEN_INPUT = channel(pushed.generate)}
+package.loaded["lib.backend.channels"].fetch_inputs = {package.loaded["lib.backend.channels"].SKYSCRAPER_INPUT}
 local config_values = {main = {cacheFolder = '"/mnt/mmc/cache"'}}
 package.loaded["helpers.config"] = {skyscraper_config = {read = function(_, section, key)
     return config_values[section] and config_values[section][key] end}, user_config = {read = function() return nil end}}

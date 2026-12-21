@@ -13,7 +13,16 @@ local channels = {
     -- Publicador único de artes no catálogo (lib/backend/publication_backend.lua)
     PUBLICATION_REQUEST = love.thread.getChannel("publication_request"),
     PUBLICATION_RESULT = love.thread.getChannel("publication_result"),
-    PUBLICATION_ABORT = love.thread.getChannel("publication_abort")
+    PUBLICATION_ABORT = love.thread.getChannel("publication_abort"),
+    -- Segundo produtor (opt-in): entrada própria, para o escalonador escolher o slot.
+    SKYSCRAPER_INPUT_2 = love.thread.getChannel("skyscraper_input_2"),
+    -- Parada entre produtores (falha de provedor/infraestrutura). Persistente (peek) e
+    -- escopada pela execução; limpa em restart_threads. Não substitui o término confirmado.
+    FETCH_STOP = love.thread.getChannel("skyscraper_fetch_stop")
 }
+
+-- Entrada de cada slot de produtor, por número (1 = canal histórico).
+channels.fetch_inputs = {channels.SKYSCRAPER_INPUT, channels.SKYSCRAPER_INPUT_2}
+channels.MAX_FETCH_WORKERS = #channels.fetch_inputs
 
 return channels

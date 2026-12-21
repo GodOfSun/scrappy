@@ -19,7 +19,13 @@ M.PHASES = {pending = true, fetching = true, ["cache-ready"] = true, generating 
     consolidated = true, failed = true}
 
 local SUMMARY_HEADER = "#scrappy-job 2"
+-- v2: cinco campos + saídas. v3 (só quando há diagnóstico de produtor): três campos fixos
+-- opcionais (último worker, tentativa/claim, provedor reservado) antes das saídas. Um binário
+-- anterior não reconhece o cabeçalho v3 e falha fechado (re-planeja); jobs sem diagnóstico
+-- continuam v2 e legíveis por ele. Os campos são só diagnóstico: nunca posse viva nem prova de skip.
 local PLATFORM_HEADER = "#scrappy-checkpoint 2"
+local PLATFORM_HEADER_V3 = "#scrappy-checkpoint 3"
+M.DIAG_FIELDS = 3
 
 -- Nomes e caminhos com tabulação, CR, LF ou NUL não são gravados (o
 -- planejador já os rejeita; o exFAT nem os permite).
@@ -185,14 +191,36 @@ local function outputs_ok(row)
     return true
 end
 
+-- Diagnóstico de produtor de uma linha: {worker = n, attempt = n, provider = "nome"}.
+-- Valores inválidos viram "-" (desconhecido); nada aqui é lido como evidência.
+local function diag_fields(diag)
+    local worker = diag and count(diag.worker) and tostring(diag.worker) or "-"
+    local attempt = diag and count(diag.attempt) and tostring(diag.attempt) or "-"
+    local provider = diag and type(diag.provider) == "string" and diag.provider:match("^[%w_]+$") or "-"
+    return worker, attempt, provider
+end
+
+local function has_diag(rows)
+    for _, row in ipairs(rows) do
+        if row.diag and M.recordable(row.name) and M.PHASES[row.phase] and outputs_ok(row) then return true end
+    end
+    return false
+end
+
 -- rows: lista ordenada por name. Linhas que não podem ser gravadas são omitidas.
+-- Com diagnóstico em alguma linha o arquivo inteiro usa o cabeçalho v3 (campos fixos em todas as linhas).
 function M.render_platform(folder, rows)
-    local out = {PLATFORM_HEADER .. "\t" .. folder}
+    local v3 = has_diag(rows)
+    local out = {(v3 and PLATFORM_HEADER_V3 or PLATFORM_HEADER) .. "\t" .. folder}
     local n = 0
     for _, row in ipairs(rows) do
         if M.recordable(row.name) and M.PHASES[row.phase] and outputs_ok(row) then
             local fields = {row.name, row.size and tostring(row.size) or "-", row.mtime and tostring(row.mtime) or "-",
                 row.phase, tostring(row.attempt or 0)}
+            if v3 then
+                local worker, attempt, provider = diag_fields(row.diag)
+                fields[#fields + 1], fields[#fields + 2], fields[#fields + 3] = worker, attempt, provider
+            end
             if row.phase == "consolidated" then
                 local kinds = {}
                 for kind in pairs(row.outputs) do kinds[#kinds + 1] = kind end
@@ -233,25 +261,41 @@ end
 function M.parse_platform(bytes, folder)
     if type(bytes) ~= "string" or bytes:sub(-1) ~= "\n" then return nil end
     local rows, header, ended = {}, nil, false
+    local fixed = 5
     for line in bytes:gmatch("([^\n]*)\n") do
         if ended then return nil end
         if not header then
             header = line
-            if header ~= PLATFORM_HEADER .. "\t" .. folder then return nil end
+            if header == PLATFORM_HEADER_V3 .. "\t" .. folder then
+                fixed = 5 + M.DIAG_FIELDS
+            elseif header ~= PLATFORM_HEADER .. "\t" .. folder then
+                return nil
+            end
         elseif line:sub(1, 5) == "#end\t" then
             if tonumber(line:sub(6)) ~= #rows then return nil end
             ended = true
         else
             local f = split_tabs(line)
-            if #f < 5 or (#f - 5) % 3 ~= 0 then return nil end
+            if #f < fixed or (#f - fixed) % 3 ~= 0 then return nil end
             local size, ok_size = attr(f[2])
             local mtime, ok_mtime = attr(f[3])
             local attempt = tonumber(f[5])
             if f[1] == "" or not ok_size or not ok_mtime or not M.PHASES[f[4]] or not count(attempt) then return nil end
             local row = {name = f[1], size = size, mtime = mtime, phase = f[4], attempt = attempt}
-            if #f > 5 then
+            if fixed > 5 then
+                -- Diagnóstico: "-" = desconhecido; um valor malformado invalida o arquivo (fail closed).
+                local worker, claim, provider = f[6], f[7], f[8]
+                local w, c = tonumber(worker), tonumber(claim)
+                if (worker ~= "-" and not count(w)) or (claim ~= "-" and not count(c))
+                    or (provider ~= "-" and not provider:match("^[%w_]+$")) then return nil end
+                if worker ~= "-" or claim ~= "-" or provider ~= "-" then
+                    row.diag = {worker = worker ~= "-" and w or nil, attempt = claim ~= "-" and c or nil,
+                        provider = provider ~= "-" and provider or nil}
+                end
+            end
+            if #f > fixed then
                 row.outputs = {}
-                for i = 6, #f, 3 do
+                for i = fixed + 1, #f, 3 do
                     local osize = tonumber(f[i + 1])
                     if f[i] == "" or not count(osize) or f[i + 2] == "" then return nil end
                     row.outputs[f[i]] = {size = osize, path = f[i + 2]}

@@ -5,6 +5,7 @@
 -- um consumidor; concurrentGeneration só vale para Classic e nunca é
 -- reinterpretado como limite do Consumer.
 local FetchBatch = require("lib.fetch_batch")
+local Producers = require("lib.scrape_producers")
 local M = {}
 
 M.MODES = {"classic", "consumer"}
@@ -60,8 +61,12 @@ function M.load(read)
     -- Fetch em lote: independente do lote de publicação; padrão 1 (individual).
     local fetch_batch, fetch_warnings = FetchBatch.load(read)
     for _, warning in ipairs(fetch_warnings) do warnings[#warnings + 1] = warning end
+    -- Pool de produtores: padrão 1; o plano efetivo sai de lib.scrape_producers.plan.
+    local producers, producer_warnings = Producers.load(read)
+    for _, warning in ipairs(producer_warnings) do warnings[#warnings + 1] = warning end
     return {
         fetch_batch = fetch_batch,
+        producers = producers,
         mode = mode,
         batch = batch,
         queue = queue,
@@ -89,6 +94,11 @@ end
 
 -- Valores a gravar ao trocar um controle (sempre válidos).
 function M.mode_value(index) return index == 2 and "consumer" or "classic" end
+
+-- Contagem de produtores (1..2): sempre um valor válido gravado.
+M.PRODUCER_OPTIONS = {"1", "2"}
+function M.producers_index(count) return math.max(1, math.min(#M.PRODUCER_OPTIONS, tonumber(count) or 1)) end
+function M.producers_value(index) return (Producers.validate(M.PRODUCER_OPTIONS[index])) end
 
 function M.batch_value(index)
     return (M.validate_batch(M.BATCH_OPTIONS[index]))

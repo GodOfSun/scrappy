@@ -263,6 +263,17 @@ function Job:phase(source, phase)
     return true
 end
 
+-- Diagnóstico do último claim de fetch (worker, tentativa, provedor). Só em memória até a
+-- próxima gravação agrupada da plataforma: nenhuma gravação por claim e nunca o job inteiro.
+-- Não é posse viva nem evidência: a recuperação só olha fase, atributos e saídas.
+function Job:claim(source, diag)
+    local row, P = row_of(self, source)
+    if not row or row.phase == "consolidated" then return false end
+    row.diag = {worker = diag and diag.worker, attempt = diag and diag.attempt, provider = diag and diag.provider}
+    P.soft = true
+    return true
+end
+
 -- Somente depois da verificação do cache persistido.
 function Job:cache_ready(source)
     local row, P = row_of(self, source)

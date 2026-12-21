@@ -134,6 +134,13 @@ local function on_batch_change(_, idx)
   user_config:save()
 end
 
+-- Produtores de fetch (1-2): o valor é sempre válido; 2 só vale com sobreposição, workspaces
+-- isolados e provedor autorizado em config.ini (veja config.ini.example); senão segue 1.
+local function on_producers_change(_, idx)
+  user_config:insert("main", "pipelineProducers", tostring(ScrapeSettings.producers_value(idx)))
+  user_config:save()
+end
+
 local function on_resume_toggle()
   local enabled = user_config:read("main", "resumeJobs") ~= "0"
   user_config:insert("main", "resumeJobs", enabled and "0" or "1")
@@ -445,6 +452,13 @@ function settings:load()
         options = ScrapeSettings.BATCH_OPTIONS,
         startIndex = ScrapeSettings.batch_index(scrape_settings.batch),
         onChange = on_batch_change
+      }
+      + label { text = 'Consumer: fetch producers (2 also needs config.ini opt-in):' }
+      + select {
+        width = w_width - 20,
+        options = ScrapeSettings.PRODUCER_OPTIONS,
+        startIndex = ScrapeSettings.producers_index(scrape_settings.producers.count),
+        onChange = on_producers_change
       }
       + checkbox {
         text = 'Offer to resume interrupted jobs',

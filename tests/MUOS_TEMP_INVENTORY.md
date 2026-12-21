@@ -248,3 +248,19 @@ Previstos (criados só quando o usuário executar os passos de `tests/async_publ
 - `/mnt/sdcard/scrappy-batched-fetch-tests/{config.ini.bak-20261220,skyscraper_config.ini.bak-20261220}`: backups para restaurar (cacheFolder, scraperModule, chaves do teste). Caches isolados `app-cache-size*` e `/mnt/sdcard/scrappy-resp-bench/bf-app-*`: 4.2 com o app.
 - 20/12/2026 (limpeza de `optimize-batched-rom-fetch`): apagados `app-cache-size*`, `providers-*`, `sweep-*`, `scrappy-resp-bench/bf-app-*`, `/tmp/scrappy-{bf,async}.tar`, `/tmp/bf-*` e `/tmp/resp-mon.pid`. **Pendente (app aberto):** restaurar `cataloguePath`/`romPath` do `config.ini` (sobra do prep Classic) e então apagar `scrappy-batched-fetch-tests/` (backups) e `scrappy-ui-bench/bf-smoke-classic`.
 - 20/12/2026: limpeza concluída (app fechado): `cataloguePath`/`romPath` removidos, `scrapePipelineMode = consumer` restaurado, `scrappy-batched-fetch-tests/` e `scrappy-ui-bench/bf-smoke-classic` apagados. Nada pendente desta mudança.
+
+## add-parallel-scrape-producers (20/12/2026)
+
+**Criados em 20/12/2026 via SSH** (build novo extraído em `<app>`, backup do anterior em `prev-build/prev.tar`; `roms/GBC` e `roms/MD` com 12 ROMs copiadas cada;
+execuções `p1-b1-r1`, ... conforme o trace; provedor TheGamesDB). Confirmar os nomes exatos antes de qualquer limpeza:
+
+| Caminho | Finalidade |
+|---|---|
+| `/tmp/scrappy-parallel.tar`, `/tmp/parallel_producers_bench.sh` | Pacote do build de teste e script de medição (somem no reboot) |
+| `/mnt/sdcard/scrappy-parallel-producers/prev-build/prev.tar` | Backup do build anterior (reversão) |
+| `/mnt/sdcard/scrappy-parallel-producers/roms/<pasta>/` e `roms/<pasta>.md5` | Cópias das ROMs de teste (as reais ficam só de leitura) |
+| `/mnt/sdcard/scrappy-parallel-producers/<nome>/{catalogue,cache,params,res.csv,run.log,...}` | Uma execução 1×2 produtores: catálogo e cache frios isolados |
+| `/mnt/sdcard/scrappy-parallel-producers/{config.ini.orig,skyscraper_config.ini.orig}` | Backups para `restore` (o `prep` regrava `config.ini` e o `cacheFolder` do `skyscraper_config.ini`) |
+| `<app>/data/engine-workspaces/` | Workspaces do motor durante a execução; removidos ao fim de cada processo |
+
+- 20/12/2026 (fim das medições de `add-parallel-scrape-producers`): `config.ini` e `skyscraper_config.ini` restaurados; apagados `roms/`, `cache/`, `catalogue/` de cada execução e `/tmp/scrappy-parallel.tar`. **Restam** em `/mnt/sdcard/scrappy-parallel-producers/`: `prev-build/prev.tar` (reverter o build), `*.orig`, e `p1-b1-r1|r2`, `p2-b1-r1|r2`, `p2-cancel`, `p2-samecache`, `p2-offline`, `p2-mixed` (só `run.log`, `res.csv`, `params`, md5; ~11 MB), mais `/tmp/parallel_producers_bench.sh`. Apagar a pasta inteira depois de conferir o trace.

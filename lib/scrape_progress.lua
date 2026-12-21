@@ -64,6 +64,11 @@ function M.lines(c, status)
     if (c.fetch_batch or 0) > 0 then
         lines.cache = lines.cache .. string.format(" | Fetch batch: %d", c.fetch_batch)
     end
+    -- Pool de produtores (só com mais de um): fetches ativos/efetivos. A posição da plataforma
+    -- não implica que as anteriores terminaram; a conclusão vem dos contadores por ROM.
+    if (c.producers or 1) > 1 then
+        lines.cache = lines.cache .. string.format(" | Fetches: %d/%d", c.producers_active or 0, c.producers)
+    end
     -- Cópias aguardando o publicador (enfileiradas ou em andamento).
     if (c.publishing or 0) > 0 then
         lines.output = lines.output .. string.format(" | Publishing: %d", c.publishing)

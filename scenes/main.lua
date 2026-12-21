@@ -253,6 +253,7 @@ local consolidation_work = require("lib.consolidation_work")
 local Journal = require("lib.scrape_checkpoint")
 local Resume = require("lib.scrape_resume")
 local ScrapeSettings = require("lib.scrape_settings")
+local Producers = require("lib.scrape_producers")
 local Progress = require("lib.scrape_progress")
 local DashboardState = require("lib.dashboard_state")
 local Prep = require("lib.scrape_prep")
@@ -301,7 +302,14 @@ local function progress_counts()
     if not state.ledger then return nil end
     local c = Progress.counts(state.ledger.entries, state.consolidation and state.consolidation.results)
     c.publishing = state.consolidation and state.consolidation:queue_depth() or 0
-    c.fetch_batch = (state.pipeline and state.pipeline.group and state.pipeline.group.open > 1) and state.pipeline.group.open or 0
+    -- Maior lote de fetch ativo (ROMs num mesmo processo) e produtores ativos/efetivos.
+    c.fetch_batch = 0
+    if state.pipeline then
+        for _, group in ipairs(state.pipeline:active_fetches()) do
+            if group.open > 1 and group.open > c.fetch_batch then c.fetch_batch = group.open end
+        end
+        c.producers_active, c.producers = state.pipeline:fetch_count(), state.pipeline.producers
+    end
     return c
 end
 
@@ -966,12 +974,33 @@ local function install_plan(run, result)
     state.work_root = run.work_root
     state.ledger = result.ledger
     state.pipeline = result.pipeline
-    state.pipeline_fetch_id = nil
+    state.fetch_slots = {}
     if state.pipeline then
+        -- Pool de produtores: só com todos os pré-requisitos (lib.scrape_producers); qualquer
+        -- dúvida mantém um produtor e o lote reduzido, com o motivo no log.
+        local plan_ = Producers.plan(run.settings, {isolated = skyscraper.isolation_enabled(),
+            mem_available_mb = Producers.mem_available_mb(function(path)
+                local file = io.open(path, "r")
+                if not file then return nil end
+                local text = file:read("*a")
+                file:close()
+                return text
+            end)})
+        for _, note in ipairs(plan_.notes) do log.write("Settings: " .. note) end
+        local authorize = function(entry)
+            return Producers.authorized(run.settings.producers, skyscraper.fetch_provider(entry.platform))
+        end
+        skyscraper.ensure_fetch_workers(plan_.producers)
+        state.pipeline:set_producers(plan_.producers, {authorized = authorize,
+            provider = function(entry) return skyscraper.fetch_provider(entry.platform) end})
         -- Fetch em lote: opt-in; só ROMs do mesmo cache, diretório, plataforma, refresh e provedor habilitado.
         local fetch_settings = run.settings.fetch_batch
-        state.pipeline:set_fetch_batch(fetch_settings and fetch_settings.size or 1,
-            FetchBatch.compatible(fetch_settings, skyscraper.fetch_provider))
+        local fetch_size = plan_.fetch_size
+        state.pipeline:set_fetch_batch(fetch_size,
+            FetchBatch.compatible(fetch_settings and {size = fetch_size, providers = fetch_settings.providers},
+                skyscraper.fetch_provider))
+        log.write(string.format("Producers: %d (requested %d), fetch batch %d", state.pipeline.producers,
+            run.settings.producers and run.settings.producers.count or 1, fetch_size))
     end
     game_file_map = plan.map
     state.tasks = plan.tasks
@@ -1068,6 +1097,9 @@ local function scrape_platforms(recovery_choice, keep_metrics)
         for _, w in ipairs(warnings) do log.write("Settings: " .. w) end
         user_config:insert("main", "scrapePipelineMode", settings.mode)
         user_config:insert("main", "pipelineBatchTarget", tostring(settings.batch))
+        if user_config:read("main", "pipelineProducers") ~= nil then
+            user_config:insert("main", "pipelineProducers", tostring(settings.producers.count))
+        end
         user_config:save()
     end
     log.write(string.format("Scrape mode: %s (batch %d, resume %s)", settings.mode, settings.batch,
@@ -1122,7 +1154,7 @@ local function scrape_platforms(recovery_choice, keep_metrics)
     state.consolidation = nil
     state.publication = nil
     state.pipeline = nil
-    state.pipeline_fetch_id = nil
+    state.fetch_slots = {}
     state.settings = settings
     state.stopping = false
     state.run_status = nil
@@ -1499,9 +1531,15 @@ end
 local function pump_pipeline()
     local pipeline = state.pipeline
     if not pipeline or not state.scraping or state.loading or publication_busy() then return end
-    local fetch_idle, generation_idle = not state.pipeline_fetch_id, #state.tasks_in_progress == 0
-    if not (fetch_idle and generation_idle) and not pipeline.overlap then return end
-    if fetch_idle and generation_idle and pipeline:finished() then
+    -- Slots de produtor ociosos: sem claim no escalonador e sem phase_finished pendente do worker.
+    local idle_slots, fetch_busy = {}, next(state.fetch_slots) ~= nil
+    for slot = 1, pipeline.producers do
+        if not state.fetch_slots[slot] then idle_slots[slot] = true end
+    end
+    local fetch_idle, generation_idle = next(idle_slots) ~= nil, #state.tasks_in_progress == 0
+    local all_idle = not fetch_busy and generation_idle
+    if not all_idle and not pipeline.overlap then return end
+    if all_idle and pipeline:finished() then
         if state.tasks ~= 0 then
             halt_scraping("Pipeline task accounting mismatch")
             return
@@ -1514,15 +1552,16 @@ local function pump_pipeline()
     local admit = not state.consolidation or state.consolidation:admit()
     if not admit and not pipeline.overlap then return end
     -- Each phase waits for its own worker to report completion.
-    local phase, entry = pipeline:next({fetch = fetch_idle, generate = generation_idle and admit})
+    local phase, entry, slot = pipeline:next({fetch = fetch_idle and idle_slots, generate = generation_idle and admit})
     if not phase then return end
     if phase == "generate" and state.consolidation then state.consolidation:reserve(entry.source_path) end
     state.fetch_phase = phase == "fetch"
     -- Fetch: o grupo ativo (1 ROM, ou várias em lote); geração: sempre uma.
     local members = {entry}
-    if phase == "fetch" and pipeline.group then
+    local claim = phase == "fetch" and pipeline.groups[slot] or nil
+    if claim then
         members = {}
-        for _, item in ipairs(pipeline.group.items) do members[#members + 1] = item.entry end
+        for _, item in ipairs(claim.items) do members[#members + 1] = item.entry end
     end
     local names = {}
     for i, member in ipairs(members) do names[i] = member.filename end
@@ -1534,14 +1573,19 @@ local function pump_pipeline()
     state.include_files[include_file] = true
     note_platform(entry.input_folder)
     if phase == "fetch" then
-        state.pipeline_fetch_id = include_file
+        state.fetch_slots[slot] = include_file
         state.pending_platforms = 1
         for i, member in ipairs(members) do
             state.ledger:register(member, phase, include_file .. ":" .. i)
             checkpoint_phase(member.source_path, "fetching")
+            -- Diagnóstico do claim só com vários produtores (o padrão mantém o formato v2). Fica em
+            -- memória até a próxima gravação agrupada; nunca é posse viva nem prova de skip.
+            if pipeline.producers > 1 and state.checkpoint then
+                state.checkpoint:claim(member.source_path, {worker = slot, attempt = claim.attempt, provider = claim.provider})
+            end
         end
         skyscraper.fetch_artwork(entry.platform_path, entry.input_folder, entry.platform, nil,
-            include_file, entry.refresh, names, state.run_id, #names > 1)
+            include_file, entry.refresh, names, state.run_id, #names > 1, slot, claim.attempt)
     else
         state.ledger:register(entry, phase, include_file)
         checkpoint_phase(entry.source_path, "generating")
@@ -1621,11 +1665,17 @@ local function update_state(t)
         halt_scraping(t.error, "Error", t.error)
         return
     end
-    if state.scraping and state.pipeline and state.pipeline_fetch_id and t.kind == "phase_finished" and t.phase == "fetch"
-        and t.run_id == state.run_id and t.task_id == state.pipeline_fetch_id then
-        state.pipeline_fetch_id = nil
-        state.include_files[t.include_file] = nil
-        state.pending_platforms = 0
+    if state.scraping and state.pipeline and t.kind == "phase_finished" and t.phase == "fetch"
+        and t.run_id == state.run_id then
+        -- O slot só volta quando o worker dono do claim confirma o fim (identidade exata).
+        for slot, include_file in pairs(state.fetch_slots) do
+            if include_file == t.task_id and (t.worker == nil or t.worker == slot) then
+                state.fetch_slots[slot] = nil
+                state.include_files[t.include_file] = nil
+                state.pending_platforms = next(state.fetch_slots) and 1 or 0
+                break
+            end
+        end
     end
     if t.log then
         table.insert(state.log, t.log)

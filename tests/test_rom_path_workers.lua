@@ -10,7 +10,8 @@ local function channel()
 end
 local channels = {}
 for _, name in ipairs({"SKYSCRAPER_INPUT", "SKYSCRAPER_GEN_INPUT", "SKYSCRAPER_ABORT", "SKYSCRAPER_OUTPUT",
-    "SKYSCRAPER_GEN_OUTPUT", "SKYSCRAPER_GAME_QUEUE", "TASK_OUTPUT"}) do channels[name] = channel() end
+    "SKYSCRAPER_GEN_OUTPUT", "SKYSCRAPER_GAME_QUEUE", "TASK_OUTPUT", "FETCH_STOP"}) do channels[name] = channel() end
+channels.fetch_inputs = {channels.SKYSCRAPER_INPUT}
 package.loaded["globals"] = true
 package.loaded["lib.log"] = {write = function() end}
 package.loaded["lib.backend.channels"] = channels

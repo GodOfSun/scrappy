@@ -46,7 +46,8 @@ local skyscraper = {
     peas_json = {}
 }
 
-local cache_thread
+local fetch_threads = {}  -- Produtores (fetch): 1 por padrão, 2 se o pool for habilitado
+local fetch_thread_count = 1
 local gen_threads = {}  -- Pool of generation threads for true parallel artwork generation
 local gen_thread_count = 1  -- Will be updated from config
 -- Cada geração de threads recebe slots de workspace novos: um slot nunca é
@@ -54,10 +55,10 @@ local gen_thread_count = 1  -- Will be updated from config
 local thread_epoch = 0
 local workspace_base = nil  -- <WORK_DIR>/data (raiz de engine-workspaces)
 
+-- O escalonador escolhe o slot do produtor (command.worker); o padrão é o 1.
 local function push_cache_command(command)
-    if channels.SKYSCRAPER_INPUT then
-        channels.SKYSCRAPER_INPUT:push(command)
-    end
+    local input = channels.fetch_inputs[command.worker or 1] or channels.SKYSCRAPER_INPUT
+    if input then input:push(command) end
 end
 
 local function push_gen_command(command)
@@ -66,42 +67,71 @@ local function push_gen_command(command)
     end
 end
 
+-- Slot de workspace do produtor n: o 1 mantém o nome histórico (e-N-fetch).
+local function fetch_slot_id(n)
+    return Workspace.slot_id(thread_epoch, "fetch", n > 1 and n or nil)
+end
+
+local function start_fetch_thread(n)
+    local thread = love.thread.newThread("lib/backend/skyscraper_backend.lua")
+    fetch_threads[n] = thread
+    -- Argumentos: identidade do slot de workspace (usada só com isolamento) e número do produtor.
+    thread:start(fetch_slot_id(n), n)
+end
+
 local function create_threads()
-    log.write(string.format("Creating Skyscraper threads (%d generation workers)", gen_thread_count))
+    log.write(string.format("Creating Skyscraper threads (%d fetch, %d generation workers)",
+        fetch_thread_count, gen_thread_count))
     thread_epoch = thread_epoch + 1
-    cache_thread = love.thread.newThread("lib/backend/skyscraper_backend.lua")
+    fetch_threads = {}
     gen_threads = {}
     for i = 1, gen_thread_count do
         gen_threads[i] = love.thread.newThread("lib/backend/skyscraper_generate_backend.lua")
     end
-    -- O argumento é a identidade do slot de workspace (usada só se houver isolamento).
-    cache_thread:start(Workspace.slot_id(thread_epoch, "fetch"))
+    for n = 1, fetch_thread_count do start_fetch_thread(n) end
     for i = 1, #gen_threads do
         gen_threads[i]:start(Workspace.slot_id(thread_epoch, "gen", i))
     end
-    log.write(string.format("Skyscraper threads started (%d generation workers)", #gen_threads))
+    log.write(string.format("Skyscraper threads started (%d fetch, %d generation workers)",
+        #fetch_threads, #gen_threads))
+end
+
+-- Garante n produtores vivos (só cresce; um produtor ocioso não consome processos do motor).
+function skyscraper.ensure_fetch_workers(n)
+    n = math.max(1, math.min(channels.MAX_FETCH_WORKERS, tonumber(n) or 1))
+    fetch_thread_count = math.max(fetch_thread_count, n)
+    for i = #fetch_threads + 1, fetch_thread_count do start_fetch_thread(i) end
+    return #fetch_threads
+end
+
+function skyscraper.fetch_worker_count() return #fetch_threads end
+
+local function clear_fetch_channels()
+    for _, input in ipairs(channels.fetch_inputs) do input:clear() end
+    channels.FETCH_STOP:clear()
 end
 
 function skyscraper.restart_threads()
     log.write("Restarting Skyscraper threads")
 
     -- A persistent abort signal is visible to every worker before the kill.
+    -- (Não é o único mecanismo: o kill abaixo e o exit de cada thread também valem.)
     channels.SKYSCRAPER_ABORT:push(true)
-    -- CRITICAL: Kill any running Skyscraper processes
+    -- CRITICAL: Kill any running Skyscraper processes (todos os produtores e geradores)
     -- Forces io.popen to return for blocked threads
     os.execute("killall -9 Skyscraper Skyscraper.aarch64 2>/dev/null")
 
     -- Clear all channels to remove any pending work
-    channels.SKYSCRAPER_INPUT:clear()
+    clear_fetch_channels()
     channels.SKYSCRAPER_GEN_INPUT:clear()
     channels.SKYSCRAPER_GAME_QUEUE:clear()
     channels.SKYSCRAPER_OUTPUT:clear()
     channels.SKYSCRAPER_GEN_OUTPUT:clear()
 
-    -- Send exit signals to cache thread and ALL gen threads
-    channels.SKYSCRAPER_INPUT:push({
-        exit = true
-    })
+    -- Send exit signals to ALL fetch threads (cada um na própria entrada) and ALL gen threads
+    for n = 1, #fetch_threads do
+        channels.fetch_inputs[n]:push({ exit = true })
+    end
     for i = 1, #gen_threads do
         channels.SKYSCRAPER_GEN_INPUT:push({
             exit = true
@@ -116,9 +146,11 @@ function skyscraper.restart_threads()
     local start_time = love.timer.getTime()
     while love.timer.getTime() - start_time < timeout do
         all_stopped = true
-        if cache_thread and cache_thread:isRunning() then
-            all_stopped = false
-            channels.SKYSCRAPER_INPUT:push({ exit = true })
+        for n = 1, #fetch_threads do
+            if fetch_threads[n] and fetch_threads[n]:isRunning() then
+                all_stopped = false
+                channels.fetch_inputs[n]:push({ exit = true })
+            end
         end
         for i = 1, #gen_threads do
             if gen_threads[i] and gen_threads[i]:isRunning() then
@@ -136,10 +168,10 @@ function skyscraper.restart_threads()
     end
 
     -- Check for errors
-    if cache_thread then
-        local err = cache_thread:getError()
+    for n = 1, #fetch_threads do
+        local err = fetch_threads[n] and fetch_threads[n]:getError()
         if err then
-            log.write("Cache thread error: " .. err)
+            log.write(string.format("Fetch thread %d error: %s", n, err))
         end
     end
     for i = 1, #gen_threads do
@@ -153,7 +185,7 @@ function skyscraper.restart_threads()
 
     -- Clear all channels
     channels.SKYSCRAPER_ABORT:clear()
-    channels.SKYSCRAPER_INPUT:clear()
+    clear_fetch_channels()
     channels.SKYSCRAPER_GEN_INPUT:clear()
     channels.SKYSCRAPER_GAME_QUEUE:clear()
     channels.SKYSCRAPER_OUTPUT:clear()
@@ -309,7 +341,7 @@ function skyscraper.shutdown()
     os.execute("killall -9 Skyscraper 2>/dev/null")
 
     -- Clear all channels to unblock threads
-    channels.SKYSCRAPER_INPUT:clear()
+    clear_fetch_channels()
     channels.SKYSCRAPER_GEN_INPUT:clear()
     channels.SKYSCRAPER_GAME_QUEUE:clear()
     channels.SKYSCRAPER_OUTPUT:clear()
@@ -566,7 +598,9 @@ end
 
 -- batch (opcional): o fetch roda um único processo com todos os `filenames`
 -- como argumentos posicionais literais (tests/batched_fetch_trace.md).
-function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id, batch)
+-- worker/claim (opcionais): slot do produtor e tentativa atribuídos pelo escalonador;
+-- voltam em todo evento do claim (tests/parallel_producers_trace.md).
+function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id, batch, worker, claim)
     local flags = {"unattend"}
     if not refresh then
         table.insert(flags, "onlymissing")
@@ -588,7 +622,7 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
     })
     skyscraper.run(command, input_folder, platform, "update", nil, {
         rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id,
-        provider = provider, batch = batch == true or nil
+        provider = provider, batch = batch == true or nil, worker = worker, claim = claim
     })
 end
 
