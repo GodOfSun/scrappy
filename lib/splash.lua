@@ -47,7 +47,7 @@ local function refresh_texts()
     app_name = love.graphics.newText(title_font, "Scrappy")
     app_version_text = love.graphics.newText(sub_font, _G.version)
     credits_author = love.graphics.newText(credits_font, "Author — gabrielfvale")
-    credits_maintainer = love.graphics.newText(credits_font, "Maintainer — saitamasahil")
+    credits_maintainer = love.graphics.newText(credits_font, "Upstream — saitamasahil")
 end
 
 local logo = love.graphics.newImage("assets/scrappy_logo.png")
@@ -760,7 +760,7 @@ function splash.draw()
         love.graphics.setColor(r, g, b, anim.version_alpha * anim.fade_out)
         love.graphics.draw(app_version_text, -app_version_text:getWidth() * 0.5, version_base_y + anim.version_y_offset)
 
-        -- Draw Maintainer
+        -- Draw Upstream
         love.graphics.setColor(r, g, b, anim.maintainer_alpha * anim.fade_out)
         love.graphics.draw(credits_maintainer, -credits_maintainer:getWidth() * 0.5, maintainer_base_y + anim.maintainer_y_offset)
 

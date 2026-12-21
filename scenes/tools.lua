@@ -1868,7 +1868,7 @@ function tools:load()
         gap = 10 * _G.scale
     } -- TODO: Implement auto update
     + listitem {
-        text = "Update Scrappy",
+        text = "Update Scrappy (manual)",
         width = item_width,
         onClick = on_app_update,
         icon = "download"

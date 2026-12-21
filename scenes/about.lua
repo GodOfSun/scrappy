@@ -70,7 +70,8 @@ function about:load()
 
   -- Section 2: Credits
   content = content + section_card("Credits", {
-    "Maintained by saitamasahil",
+    "Fork: GodOfSun",
+    "Based on saitamasahil/scrappy",
     "Original author: gabrielfvale",
     "License: MIT",
   }, { id = "section_credits" })
@@ -78,7 +79,7 @@ function about:load()
   -- Section 3: Tech
   content = content + section_card("Built With", {
     "LÖVE framework & Skyscraper backend",
-    "github.com/saitamasahil/scrappy",
+    "github.com/GodOfSun/scrappy",
   }, { id = "section_tech" })
 
   -- Section 4: Support with QR
@@ -125,7 +126,7 @@ function about:load()
       -- Caption below QR
       local text_color = theme:read_color("label", "LABEL_TEXT", "#dfe6e9")
       love.graphics.setColor(text_color)
-      love.graphics.printf("Scan to support on Ko-fi", self.x, qr_y + scaled_h + 24 * _G.scale, self.width, "center")
+      love.graphics.printf("Support upstream on Ko-fi", self.x, qr_y + scaled_h + 24 * _G.scale, self.width, "center")
     end
   }
 

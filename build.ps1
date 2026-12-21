@@ -162,6 +162,10 @@ $major = $majorMatch.Groups[1].Value
 $minor = $minorMatch.Groups[1].Value
 $patch = $patchMatch.Groups[1].Value
 $tag = "v$major.$minor.$patch"
+$extraMatch = [regex]::Match($globalsContent, '(?m)^\s*extra\s*=\s*"([A-Za-z0-9.-]*)"')
+if ($extraMatch.Success -and $extraMatch.Groups[1].Value) {
+    $tag += "-" + $extraMatch.Groups[1].Value
+}
 Write-Host "Building version: $tag"
 
 # Set up paths
@@ -197,6 +201,7 @@ if (Test-Path -LiteralPath (Join-Path $ProjectRoot "scripts") -PathType Containe
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "templates") -Destination $workHiddenDir -Recurse -Force
 
 # Copy configuration files
+Copy-Item -LiteralPath (Join-Path $ProjectRoot "LICENSE.md") -Destination $workHiddenDir -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "conf.lua") -Destination $workHiddenDir -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "globals.lua") -Destination $workHiddenDir -Force
 Copy-Item -LiteralPath (Join-Path $ProjectRoot "main.lua") -Destination $workHiddenDir -Force

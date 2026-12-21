@@ -58,6 +58,8 @@ if [ -z "$MAJOR" ] || [ -z "$MINOR" ] || [ -z "$PATCH" ]; then
 fi
 
 TAG="v${MAJOR}.${MINOR}.${PATCH}"
+EXTRA=$(sed -nE 's/^[[:space:]]*extra[[:space:]]*=[[:space:]]*"([A-Za-z0-9.-]*)".*/\1/p' "$PROJECT_ROOT/globals.lua")
+if [ -n "$EXTRA" ]; then TAG="$TAG-$EXTRA"; fi
 echo "Building version: $TAG"
 
 # Set up paths
@@ -82,6 +84,7 @@ cp -r "$PROJECT_ROOT/scripts" "$WORKDIR/Scrappy/.scrappy/" 2>/dev/null || true
 cp -r "$PROJECT_ROOT/templates" "$WORKDIR/Scrappy/.scrappy/"
 
 # Copy configuration files
+cp "$PROJECT_ROOT/LICENSE.md" "$WORKDIR/Scrappy/.scrappy/"
 cp "$PROJECT_ROOT/conf.lua" "$WORKDIR/Scrappy/.scrappy/"
 cp "$PROJECT_ROOT/globals.lua" "$WORKDIR/Scrappy/.scrappy/"
 cp "$PROJECT_ROOT/main.lua" "$WORKDIR/Scrappy/.scrappy/"
