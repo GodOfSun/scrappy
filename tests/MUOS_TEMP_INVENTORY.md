@@ -4,12 +4,10 @@ Registro compartilhado entre as changes do Scrappy. **Não executar limpeza enqu
 
 ## Situação atual: LIMPO (22/12/2026)
 
-Limpeza pedida pelo usuário e executada com o app fechado. As tabelas abaixo são histórico: os caminhos em `/mnt/sdcard/scrappy-*`, as cópias `ScrappyProviderBench20261221` e `ScrappyReleaseSmoke20261222` e os temporários em `/tmp` não existem mais, com estas exceções:
+Limpeza pedida pelo usuário e executada com o app fechado. As tabelas abaixo são histórico: os caminhos em `/mnt/sdcard/scrappy-*`, as cópias `ScrappyProviderBench20261221` e `ScrappyReleaseSmoke20261222` e os temporários em `/tmp` não existem mais. `scrappy-lock-tests/probe-vqtal3yp/` e `scrappy-ui-backup/` (este não constava no inventário) foram removidos por último, após confirmação do usuário. Ficaram só os dados do app principal:
 
 | Caminho mantido no RG35XX | Motivo |
 |---|---|
-| `/mnt/sdcard/scrappy-lock-tests/probe-vqtal3yp/` | Origem a confirmar com o usuário antes de remover |
-| `/mnt/sdcard/scrappy-ui-backup/` | Não constava neste inventário. Contém `config.md5` e `install.tar` (backup do app de 19/12/2026, com `config.ini`) |
 | `<app>/data/checkpoints/` e `<app>/data/output/.scrappy-work/run-1/` | Dados do app principal. Há uma execução real do usuário inacabada. O formato antigo (`legacy/`) também ficou |
 
 Antes da remoção, cada pasta foi inspecionada: nenhuma ROM sem original em `/mnt/sdcard/Roms`, nenhum arquivo estranho aos testes e nenhuma referência na configuração do app principal. Os relatórios foram salvos no computador em `evidencias-rg35xx-20261222.tar`, ao lado do repositório e fora do Git, sem credenciais.
