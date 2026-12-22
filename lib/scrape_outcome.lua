@@ -43,6 +43,22 @@ local function rate_limited(s)
         or s:find("rate limit", 1, true) or s:find("api closed", 1, true)
 end
 
+-- A bare 403/Forbidden can be an intermediary or service-wide failure.
+-- Only explicit provider evidence authorizes other providers to continue.
+local function provider_rejection(s, category)
+    local diagnostic = s:match("^%s*(.-)%s*$")
+    if category == "rate_limit" then
+        return diagnostic:match("^http%s+429%f[%D]") ~= nil
+            or diagnostic:match("^server response status%s*[:=]?%s*429%f[%D]") ~= nil
+            or diagnostic:match("^maxrequests%w*%f[%W]") ~= nil
+            or diagnostic:match("^maxthreadsreached%f[%W]") ~= nil
+    end
+    return diagnostic:match("^http%s+401%f[%D]") ~= nil
+        or diagnostic:match("^server response status%s*[:=]?%s*401%f[%D]") ~= nil
+        or diagnostic:match("^invalid credentials%f[%W]") ~= nil
+        or diagnostic:match("^authentication failed%f[%W]") ~= nil
+end
+
 function M.classify(message)
     local s = (message or ""):lower()
     if rate_limited(s) then return "rate_limit" end
@@ -87,6 +103,8 @@ function M.observe(result, line, title, err, skipped, kind)
     if err then
         local category = M.classify(err)
         local auth = provider_auth(err) and category ~= "rate_limit"
+        if category == "transient" or (category == "infrastructure" and not auth
+            and not err:find("Cannot continue!", 1, true)) then result.shared_failure = err end
         if not result.error or category == "rate_limit"
             or (result.category ~= "rate_limit" and not result.provider_auth and
                 (auth or (category == "infrastructure" and not err:find("Cannot continue!", 1, true)))) then
@@ -94,6 +112,8 @@ function M.observe(result, line, title, err, skipped, kind)
                 (auth and "Provider authentication or authorization failed; check configured credentials") or
                 (sensitive_line(err) and "Provider error (credential details redacted)") or err
             result.error, result.category, result.provider_auth = safe, category, auth
+            result.provider_rejection = (auth or category == "rate_limit")
+                and provider_rejection(err:lower(), category) or nil
         end
     end
     if kind == "game" and title then
@@ -193,6 +213,8 @@ function M.execute(request, phase, parser, strip, progress, cancelled)
         outcome, category, error = "failed", "infrastructure", "ROM storage unavailable: " .. root
     end
     return {outcome = outcome, category = category, error = error, title = result.title,
+        provider_rejection = request.provider_scheduling and ok and result.exit_code ~= nil
+            and outcome == "failed" and error == result.error and not result.shared_failure and result.provider_rejection,
         exit_code = result.exit_code, processed = result.processed}
 end
 

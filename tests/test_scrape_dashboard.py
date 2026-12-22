@@ -23,6 +23,11 @@ def rom_sum(counts):
 
 
 class NormalizeStateTest(unittest.TestCase):
+    def test_optional_provider_status_preserves_legacy_payload(self):
+        state = dashboard.normalize_state({"schema": 2, "provider_status": "igdb 1/1 active"})
+        self.assertEqual(state["provider_status"], "igdb 1/1 active")
+        self.assertNotIn("provider_status", dashboard.normalize_state(fixture("v1_generating.json")))
+
     def test_v1_running_still_renders(self):
         state = dashboard.normalize_state(fixture("v1_generating.json"))
         self.assertTrue(state["legacy"])

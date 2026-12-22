@@ -74,7 +74,9 @@ function M.plan(settings, env)
     if settings.mode ~= "consumer" then return serial("Classic mode uses its own scheduling") end
     if not settings.overlap then return serial("pipelineOverlap is off") end
     if not env.isolated then return serial("engine workspace isolation is unavailable") end
-    if next(producers.providers) == nil then return serial("no provider authorized in pipelineProducerProviders") end
+    if not env.provider_scheduling and next(producers.providers) == nil then
+        return serial("no provider authorized in pipelineProducerProviders")
+    end
     plan.producers = producers.count
     -- Lote com vários produtores: só com opt-in explícito e memória livre medida.
     if fetch > 1 then

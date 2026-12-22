@@ -254,6 +254,7 @@ local Journal = require("lib.scrape_checkpoint")
 local Resume = require("lib.scrape_resume")
 local ScrapeSettings = require("lib.scrape_settings")
 local Producers = require("lib.scrape_producers")
+local ProviderRoutes = require("lib.provider_routes")
 local Progress = require("lib.scrape_progress")
 local DashboardState = require("lib.dashboard_state")
 local Prep = require("lib.scrape_prep")
@@ -494,7 +495,21 @@ local function close_checkpoint(finished)
     state.checkpoint = nil
 end
 
-local function output_profile()
+local function plan_provider_routes(settings, offline)
+    if settings.mode ~= "consumer" then return nil end
+    local config = user_config:get()
+    return ProviderRoutes.plan(config, config.platforms or {}, config.platformsSelected or {},
+        skyscraper.fetch_provider, skyscraper.is_ports,
+        function(provider)
+            local value = skyscraper_config:read(provider, "userCreds")
+            if not value or not value:gsub('^"(.*)"$', "%1"):find("%S") then return false end
+            return skyscraper_config:has_credentials(provider)
+        end,
+        function(provider) return Producers.authorized(settings.producers, provider) end,
+        offline, skyscraper.supports_fetch_platform)
+end
+
+local function output_profile(routes)
     local _, catalogue_path = user_config:get_paths()
     local _, output_path = skyscraper_config:get_paths()
     return Resume.fingerprint({
@@ -503,7 +518,7 @@ local function output_profile()
         videos = artwork.is_videos_enabled() and artwork.get_video_target() or false,
         manuals = artwork.is_manuals_enabled(),
         catalogue = catalogue_path or "", output = output_path or "",
-        provider_routes = skyscraper.provider_profile()})
+        provider_routes = ProviderRoutes.profile(skyscraper.provider_profile(), routes)})
 end
 
 local checkpoint_fs = nil
@@ -546,16 +561,18 @@ local function peek_recovery()
     local journal = checkpoint_journal()
     local loaded, warning = journal:load()
     local settings = read_scrape_settings()
-    return Resume.prompt(Resume.decide(loaded, warning, output_profile(), {resume = settings.resume}))
+    local routes, err = plan_provider_routes(settings, user_config:read("main", "offlineMode") == "1")
+    if err then return nil end
+    return Resume.prompt(Resume.decide(loaded, warning, output_profile(routes), {resume = settings.resume}))
 end
 
 -- choice (do popup de recuperação): "resume" | "fresh" | "restart" | nil.
 -- Só abre o job em memória (nada é gravado); quem chama o instala em
 -- state.checkpoint quando o plano fica pronto ou o descarta (Job:discard).
-local function open_checkpoint(choice, settings)
+local function open_checkpoint(choice, settings, routes)
     local journal = checkpoint_journal()
     local loaded, warning = journal:load()
-    local profile = output_profile()
+    local profile = output_profile(routes)
     local decision = Resume.decide(loaded, warning, profile,
         {resume = not settings or settings.resume})
     if decision.reason then log.write("Checkpoint: " .. decision.reason) end
@@ -875,7 +892,7 @@ end
 -- objetos locais; nada chega ao ledger/pipeline instalados nem ao motor.
 local function prepare_run(ctl, run)
     ctl:set_phase("checkpoint")
-    prep_job = open_checkpoint(run.choice, run.settings)
+    prep_job = open_checkpoint(run.choice, run.settings, run.provider_plan)
     ctl:tick()
 
     -- Cache do Skyscraper: leitura no worker, parse fatiado, índice instalado
@@ -978,7 +995,13 @@ local function install_plan(run, result)
     if state.pipeline then
         -- Pool de produtores: só com todos os pré-requisitos (lib.scrape_producers); qualquer
         -- dúvida mantém um produtor e o lote reduzido, com o motivo no log.
+        local route_plan = run.provider_plan
+        local function provider_for(entry)
+            if route_plan then return assert(route_plan.routes[entry.input_folder], "Missing planned provider") end
+            return skyscraper.fetch_provider(entry.platform)
+        end
         local plan_ = Producers.plan(run.settings, {isolated = skyscraper.isolation_enabled(),
+            provider_scheduling = route_plan ~= nil,
             mem_available_mb = Producers.mem_available_mb(function(path)
                 local file = io.open(path, "r")
                 if not file then return nil end
@@ -992,13 +1015,13 @@ local function install_plan(run, result)
         end
         skyscraper.ensure_fetch_workers(plan_.producers)
         state.pipeline:set_producers(plan_.producers, {authorized = authorize,
-            provider = function(entry) return skyscraper.fetch_provider(entry.platform) end})
+            provider = provider_for, provider_caps = route_plan and route_plan.caps})
         -- Fetch em lote: opt-in; só ROMs do mesmo cache, diretório, plataforma, refresh e provedor habilitado.
         local fetch_settings = run.settings.fetch_batch
         local fetch_size = plan_.fetch_size
         state.pipeline:set_fetch_batch(fetch_size,
             FetchBatch.compatible(fetch_settings and {size = fetch_size, providers = fetch_settings.providers},
-                skyscraper.fetch_provider))
+                function(_, entry) return provider_for(entry) end))
         log.write(string.format("Producers: %d (requested %d), fetch batch %d", state.pipeline.producers,
             run.settings.producers and run.settings.producers.count or 1, fetch_size))
     end
@@ -1126,6 +1149,12 @@ local function scrape_platforms(recovery_choice, keep_metrics)
     end
     -- Load selected platforms
     local selected_platforms = user_config:get().platformsSelected
+    local provider_plan, route_error = plan_provider_routes(settings, offline_mode)
+    if route_error then
+        log.write("Provider settings: " .. route_error)
+        show_info_window("Provider settings", route_error)
+        return
+    end
     if cache_locks:suspended() then
         -- A previous child was never confirmed stopped; confirm before reuse.
         cache_locks:settle(skyscraper.restart_threads())
@@ -1179,6 +1208,7 @@ local function scrape_platforms(recovery_choice, keep_metrics)
     local run = {
         run_id = state.run_id, choice = recovery_choice, settings = settings,
         platforms = ordered, selected = selected_platforms or {},
+        provider_plan = provider_plan,
         load_cache = settings.mode == "consumer" or user_config:read("main", "parseCache") == "1",
         pipeline_mode = settings.mode == "consumer",
         missing_only = scrape_missing_only, offline = offline_mode,
@@ -1258,6 +1288,7 @@ function write_dashboard_state(extra)
     end
     if data.mode == nil then data.mode = state.settings and state.settings.mode or nil end
     if data.counts == nil then data.counts = progress_counts() end
+    if data.provider_status == nil and state.pipeline then data.provider_status = state.pipeline:provider_status() end
     if data.recovery == nil then data.recovery = state.recovery end
 
     local json_str = DashboardState.encode(data)
@@ -1539,6 +1570,11 @@ local function pump_pipeline()
     local fetch_idle, generation_idle = next(idle_slots) ~= nil, #state.tasks_in_progress == 0
     local all_idle = not fetch_busy and generation_idle
     if not all_idle and not pipeline.overlap then return end
+    local provider_stop = all_idle and pipeline:provider_stop_reason()
+    if provider_stop then
+        halt_scraping(provider_stop)
+        return
+    end
     if all_idle and pipeline:finished() then
         if state.tasks ~= 0 then
             halt_scraping("Pipeline task accounting mismatch")
@@ -1578,14 +1614,20 @@ local function pump_pipeline()
         for i, member in ipairs(members) do
             state.ledger:register(member, phase, include_file .. ":" .. i)
             checkpoint_phase(member.source_path, "fetching")
-            -- Diagnóstico do claim só com vários produtores (o padrão mantém o formato v2). Fica em
-            -- memória até a próxima gravação agrupada; nunca é posse viva nem prova de skip.
+            -- Registra o claim em memória. No modo com rotas explícitas, o
+            -- provedor só entra no diagnóstico após o retorno do motor.
             if pipeline.producers > 1 and state.checkpoint then
-                state.checkpoint:claim(member.source_path, {worker = slot, attempt = claim.attempt, provider = claim.provider})
+                state.checkpoint:claim(member.source_path, {worker = slot, attempt = claim.attempt,
+                    provider = not pipeline.provider_caps and claim.provider or nil})
             end
         end
-        skyscraper.fetch_artwork(entry.platform_path, entry.input_folder, entry.platform, nil,
-            include_file, entry.refresh, names, state.run_id, #names > 1, slot, claim.attempt)
+        if pipeline.provider_caps then
+            log.write(string.format("Fetch provider %s (slot %d, %d ROMs)", claim.provider, slot, #names))
+        end
+        local dispatched, queued = pcall(skyscraper.fetch_artwork, entry.platform_path, entry.input_folder, entry.platform, nil,
+            include_file, entry.refresh, names, state.run_id, #names > 1, slot, claim.attempt,
+            pipeline.provider_caps and claim.provider)
+        if not dispatched or queued ~= true then halt_scraping("Fetch dispatch failed") end
     else
         state.ledger:register(entry, phase, include_file)
         checkpoint_phase(entry.source_path, "generating")
@@ -1612,6 +1654,15 @@ local function update_state(t)
         if not entry then
             log.write("Ignoring unmatched/duplicate terminal event: " .. tostring(t.task_id))
             return
+        end
+        if t.phase == "fetch" and state.pipeline and state.pipeline.provider_caps then
+            if state.checkpoint and t.fetch_attempted and not t.cache_only then
+                state.checkpoint:claim(entry.source_path, {worker = t.worker, attempt = t.claim, provider = t.provider})
+            end
+            if t.category == "provider_suspended"
+                and state.pipeline:suspend_provider(t.provider, t.error or "Provider rejected the fetch") then
+                log.write("Provider paused: " .. t.provider .. " | " .. (t.error or "Provider rejected the fetch"))
+            end
         end
         if action == "repaired" then
             -- ROM de um lote sem cache verificado: volta uma vez ao caminho individual.

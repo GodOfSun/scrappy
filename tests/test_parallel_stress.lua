@@ -16,18 +16,20 @@ local function rng(seed)
     end
 end
 
-local function run(seed, capacity, fetch_size, producers, target)
+local function run(seed, capacity, fetch_size, producers, target, routed)
     local rand = rng(seed)
     local locks = CacheLock.new()
     local p = Pipeline.new(capacity, target, locks, true)
-    p:set_producers(producers)
+    p:set_producers(producers, routed and {provider_caps = {}, provider = function(e) return e.provider end})
     p:set_fetch_batch(fetch_size, function(e) return not e.filename:find("^x") end)
     local ledger = Ledger.new("stress")
     -- Plataformas em blocos contíguos (ordem do plano), tamanhos variados e alguns itens já em cache.
     local caches, index = {}, 0
     while index < TOTAL do
         local size = math.min(TOTAL - index, 200 + rand(1800))
-        caches[#caches + 1] = {key = "/cache/p" .. (#caches + 1), from = index + 1, to = index + size}
+        local provider = #caches % 2 == 0 and "screenscraper" or "thegamesdb"
+        caches[#caches + 1] = {key = "/cache/p" .. (#caches + 1), from = index + 1, to = index + size,
+            provider = routed and provider or nil}
         index = index + size
     end
     local verified = {}
@@ -37,7 +39,7 @@ local function run(seed, capacity, fetch_size, producers, target)
             -- Nomes variados (o LuaJIT do aparelho degrada com nomes que só diferem no fim).
             local id = string.format("%s%05d-%d", rand(10) == 1 and "x" or "g", rand(99999), i)
             local e = {source_path = "/roms/" .. id, filename = id, platform = c.key, platform_path = "/roms",
-                input_folder = "/roms"}
+                input_folder = "/roms", provider = c.provider}
             ledger:add(e)
             local cached = rand(10) == 1
             p:add(e, c.key, cached)
@@ -64,7 +66,15 @@ local function run(seed, capacity, fetch_size, producers, target)
         local holders, n = locks.holders, 0
         for _ in pairs(holders) do n = n + 1 end
         assert(n == active + (generating and 1 or 0), "posses não batem com claims + geração")
-        for _, g in pairs(p.groups) do assert(holders[g.owner.cache] == g.owner, "claim sem o lock do cache") end
+        local provider_claims = {}
+        for _, g in pairs(p.groups) do
+            assert(holders[g.owner.cache] == g.owner, "claim sem o lock do cache")
+            if routed then
+                assert(not provider_claims[g.provider], "limite de um fetch por provedor excedido")
+                provider_claims[g.provider] = true
+                for _, item in ipairs(g.items) do assert(item.entry.provider == g.provider) end
+            end
+        end
         if generating then assert(holders[generating.item.cache] == generating.item) end
         assert(publishing <= publish_limit, "um publicador: fila acima do limite")
         peak_active = math.max(peak_active, active)
@@ -116,7 +126,7 @@ local function run(seed, capacity, fetch_size, producers, target)
         local m = table.remove(claim.open, k)
         local roll = rand(100)
         local ev = {kind = "terminal", run_id = "stress", task_id = m.id, source_path = m.entry.source_path,
-            phase = "fetch", worker = claim.slot, claim = claim.group.attempt}
+            phase = "fetch", worker = claim.slot, claim = claim.group.attempt, provider = claim.group.provider}
         if roll <= 70 then
             ev.outcome, ev.success = "success", true
             verified[m.entry.source_path] = true
@@ -226,11 +236,12 @@ local configs = {
     {seed = 3, capacity = 5, fetch = 4, producers = 2, target = 3},
     {seed = 4, capacity = 1, fetch = 3, producers = 2, target = 1},
     {seed = 5, capacity = 50, fetch = 6, producers = 1, target = 25},
+    {seed = 6, capacity = 50, fetch = 5, producers = 2, target = 25, routed = true},
 }
 collectgarbage("collect")
 local base_kb = collectgarbage("count")
 for _, c in ipairs(configs) do
-    local r = run(c.seed, c.capacity, c.fetch, c.producers, c.target)
+    local r = run(c.seed, c.capacity, c.fetch, c.producers, c.target, c.routed)
     print(string.format("stress seed=%d cap=%d fetch=%d producers=%d: %d itens, %d transições, %.1f s, " ..
         "pico claims=%d prontos=%d reservas=%d, lotes=%d únicos=%d reparos=%d, ok=%d falhas=%d, heap %.0f KB",
         r.seed, r.capacity, r.fetch, r.producers, TOTAL, r.transitions, r.seconds, r.peak_active, r.peak_ready,

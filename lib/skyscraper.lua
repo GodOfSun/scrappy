@@ -57,8 +57,11 @@ local workspace_base = nil  -- <WORK_DIR>/data (raiz de engine-workspaces)
 
 -- O escalonador escolhe o slot do produtor (command.worker); o padrão é o 1.
 local function push_cache_command(command)
-    local input = channels.fetch_inputs[command.worker or 1] or channels.SKYSCRAPER_INPUT
-    if input then input:push(command) end
+    local input = channels.fetch_inputs[command.worker or 1]
+    if not input and command.worker == nil then input = channels.SKYSCRAPER_INPUT end
+    if not input then return false end
+    input:push(command)
+    return true
 end
 
 local function push_gen_command(command)
@@ -203,13 +206,16 @@ end
 
 -- Returns the preferred module for a given platform
 -- Ports always use TheGamesDB, other platforms respect Advanced Tools selection
+function skyscraper.is_ports(platform)
+    return platform ~= nil and (normalize_platform(platform) == "ports"
+        or tostring(platform):lower():find("ports", 1, true) ~= nil)
+end
+
 local function get_default_module_for(platform)
     if not platform then return "screenscraper" end
-    local pea_key = normalize_platform(platform)
-
     -- Ports: use IGDB if explicitly selected, otherwise fall back to TheGamesDB
     -- ScreenScraper lacks port and PC game coverage
-    if pea_key == "ports" or tostring(platform):lower():find("ports") then
+    if skyscraper.is_ports(platform) then
         if skyscraper.module == "igdb" then
             return "igdb"
         end
@@ -222,7 +228,7 @@ local function get_default_module_for(platform)
     end
 
     -- Fall back to peas.json scraper list
-    local entry = skyscraper.peas_json[pea_key]
+    local entry = skyscraper.peas_json[normalize_platform(platform)]
     local scrapers = entry and entry.scrapers
     if scrapers and #scrapers > 0 then
         -- Prefer ScreenScraper when available for broader coverage
@@ -404,6 +410,7 @@ local function generate_command(config)
     if config.fetch then
         command = string.format('%s -s %s', command, config.module)
         command = string.format('%s --verbosity 1 --stderr', command)
+        if config.single_thread then command = command .. " -t 1" end
     end
     if config.use_config then
         command = string.format('%s -c %s', command, rom_paths.quote(skyscraper.config_path))
@@ -535,7 +542,7 @@ function skyscraper.run(command, input_folder, platform, op, game, metadata)
     if payload.op == "generate" then
         push_gen_command(payload)
     else
-        push_cache_command(payload)
+        return push_cache_command(payload)
     end
 end
 
@@ -596,23 +603,28 @@ function skyscraper.fetch_provider(platform)
     return get_default_module_for(platform)
 end
 
+function skyscraper.supports_fetch_platform(platform)
+    return skyscraper.peas_json[normalize_platform(platform)] ~= nil
+end
+
 -- batch (opcional): o fetch roda um único processo com todos os `filenames`
 -- como argumentos posicionais literais (tests/batched_fetch_trace.md).
 -- worker/claim (opcionais): slot do produtor e tentativa atribuídos pelo escalonador;
 -- voltam em todo evento do claim (tests/parallel_producers_trace.md).
-function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id, batch, worker, claim)
+function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, include_from, refresh, filenames, run_id, batch, worker, claim, route)
     local flags = {"unattend"}
     if not refresh then
         table.insert(flags, "onlymissing")
     end
     append_enabled_media_flags(flags)
 
-    local provider = get_default_module_for(platform)
+    local provider = route or get_default_module_for(platform)
     local command = generate_command({
         platform = platform,
         input = rom_path,
         fetch = true,
         module = provider,
+        single_thread = route ~= nil,
         flags = flags,
         start_at = start_at,
         -- Known single-ROM tasks use literal positional arguments in the worker.
@@ -620,9 +632,10 @@ function skyscraper.fetch_artwork(rom_path, input_folder, platform, start_at, in
         include_from = not filenames and include_from or nil,
         refresh = refresh
     })
-    skyscraper.run(command, input_folder, platform, "update", nil, {
+    return skyscraper.run(command, input_folder, platform, "update", nil, {
         rom_path = rom_path, include_file = include_from, filenames = filenames, run_id = run_id,
-        provider = provider, batch = batch == true or nil, worker = worker, claim = claim
+        provider = provider, batch = batch == true or nil, worker = worker, claim = claim,
+        provider_scheduling = route ~= nil
     })
 end
 

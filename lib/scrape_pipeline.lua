@@ -36,13 +36,16 @@ end
 -- Pool de produtores. count só vale com overlap (senão o escalonador é serial).
 -- opts.authorized(entry) -> bool: o provedor da ROM está autorizado a ter dois
 -- fetches simultâneos (ausente = autorizado; o plano de configuração já filtra).
--- opts.provider(entry) -> nome do provedor efetivo (só diagnóstico).
+-- opts.provider(entry) fornece a rota efetiva. Quando provider_caps está
+-- presente, limita os claims por rota; provedores sem limite explícito usam 1.
 function Pipeline:set_producers(count, opts)
     count = positive_integer(count, 1)
     assert(count <= 2, "Producer pool is limited to two")
     self.producers = self.overlap and count or 1
     self.authorized = opts and opts.authorized
     self.provider_of = opts and opts.provider
+    self.provider_caps = opts and opts.provider_caps
+    self.suspended_providers = {}
 end
 
 -- Fetch em lote (opt-in). size > 1 permite um processo do motor para vários
@@ -100,10 +103,46 @@ end
 
 function Pipeline:seal() self.sealed = true end
 
+local function provider_blocked(self, item)
+    return self.provider_caps and self.suspended_providers[self.provider_of(item.entry)] ~= nil
+end
+
+function Pipeline:suspend_provider(provider, reason)
+    if not self.provider_caps or not provider or self.suspended_providers[provider] then return false end
+    self.suspended_providers[provider] = reason
+    return true
+end
+
+function Pipeline:provider_stop_reason()
+    if not self.suspended_providers or next(self.suspended_providers) == nil or busy(self)
+        or #self.ready > 0 or not self:producer_finished() then return nil end
+    local reasons = {}
+    for provider, reason in pairs(self.suspended_providers) do reasons[#reasons + 1] = provider .. ": " .. reason end
+    table.sort(reasons)
+    return "Fetch paused. Resume after resolving " .. table.concat(reasons, "; ")
+end
+
+function Pipeline:provider_status()
+    if not self.provider_caps then return nil end
+    local active = {}
+    for _, group in pairs(self.groups) do
+        active[group.provider] = (active[group.provider] or 0) + 1
+    end
+    for provider in pairs(self.suspended_providers) do active[provider] = active[provider] or 0 end
+    local labels = {}
+    for provider, count in pairs(active) do
+        local status = self.suspended_providers[provider] and "paused" or "active"
+        labels[#labels + 1] = string.format("%s %d/%d %s", provider, count, self.provider_caps[provider] or 1, status)
+    end
+    table.sort(labels)
+    return #labels > 0 and table.concat(labels, " | ") or nil
+end
+
 function Pipeline:producer_finished()
     if not self.sealed then return false end
     for _, item in ipairs(self.ordered) do
-        if not item.done and (item.state == "pending" or item.state == "fetching") then return false end
+        if not item.done and (item.state == "fetching"
+            or (item.state == "pending" and (item.cached or not provider_blocked(self, item)))) then return false end
     end
     return true
 end
@@ -122,7 +161,8 @@ end
 
 local function pending_fetch(self, cache)
     for _, item in ipairs(self.ordered) do
-        if item.state == "pending" and not item.done and not item.cached and item.cache == cache then return true end
+        if item.state == "pending" and not item.done and not item.cached and item.cache == cache
+            and not provider_blocked(self, item) then return true end
     end
     return false
 end
@@ -166,7 +206,14 @@ end
 
 -- Um segundo fetch simultâneo só entra se o candidato e todo fetch ativo
 -- estiverem autorizados a rodar em paralelo (cota do serviço: decisão do usuário).
-local function concurrent_ok(self, item)
+local function concurrent_ok(self, item, provider)
+    if self.provider_caps then
+        local active = 0
+        for _, group in pairs(self.groups) do
+            if group.provider == provider then active = active + 1 end
+        end
+        return active < (self.provider_caps[provider] or 1)
+    end
     if not self.authorized then return true end
     if not self.authorized(item.entry) then return false end
     for _, group in pairs(self.groups) do
@@ -186,20 +233,23 @@ function Pipeline:next_fetch(slot)
     local multi = self.producers > 1
     local examined = 0
     for _, item in ipairs(self.ordered) do
-        if item.state == "pending" and not item.done then
-            examined = examined + 1
-            if multi and examined > Pipeline.SCAN_LIMIT then return nil end
+        if item.state == "pending" and not item.done and not provider_blocked(self, item) then
             local blocked = false
             -- A selected batch keeps its cache; the producer waits for it to drain.
             if self.batch and self.batch[1] and self.batch[1].cache == item.cache then blocked = true end
-            if not blocked and multi and next(self.groups) and not concurrent_ok(self, item) then blocked = true end
+            local provider = self.provider_of and self.provider_of(item.entry) or nil
+            if not blocked and multi and next(self.groups) and not concurrent_ok(self, item, provider) then blocked = true end
+            if not self.provider_caps or not blocked then
+                examined = examined + 1
+                if multi and examined > Pipeline.SCAN_LIMIT then return nil end
+            end
             if not blocked and not self.locks:acquire(item.cache, item) then blocked = true end
             if blocked and not multi then return nil end
             if not blocked then
                 if item.cache == self.yield_cache then self.yield_cache = nil end
                 self.claims = self.claims + 1
                 local group = {owner = item, items = {item}, open = 1, slot = slot, attempt = self.claims,
-                    provider = self.provider_of and self.provider_of(item.entry) or nil}
+                    provider = provider}
                 item.state, item.group = "fetching", group
                 if self.fetch_size > 1 and self.fetch_eligible and not item.individual
                     and self.fetch_eligible(item.entry, item.entry) then
@@ -210,7 +260,8 @@ function Pipeline:next_fetch(slot)
                         if #group.items >= room then break end
                         if other ~= item and other.state == "pending" and not other.done and not other.cached
                             and other.cache == item.cache then
-                            if other.individual or not self.fetch_eligible(other.entry, item.entry) then break end
+                            if other.individual or not self.fetch_eligible(other.entry, item.entry)
+                                or (self.provider_of and self.provider_of(other.entry) ~= provider) then break end
                             other.state, other.group = "fetching", group
                             group.items[#group.items + 1] = other
                             group.open = group.open + 1
@@ -319,7 +370,8 @@ function Pipeline:accept_terminal(ledger, event, verify_cache)
         local group = item.group
         if self.producers > 1 and (event.worker == nil or event.claim == nil) then return nil end
         if (event.worker ~= nil and event.worker ~= group.slot)
-            or (event.claim ~= nil and event.claim ~= group.attempt) then return nil end
+            or (event.claim ~= nil and event.claim ~= group.attempt)
+            or (self.provider_caps and event.provider ~= group.provider) then return nil end
     end
     local verified, repair = false, false
     if task.phase == "fetch" and event.outcome == "success" then

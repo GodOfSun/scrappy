@@ -35,3 +35,18 @@ customAccent=cbaa0f
 [overrides]
 [platforms]
 [platformsSelected]
+
+; Optional Consumer provider scheduling. Use discovered folder names exactly.
+; Example assigns two separate platform caches, each with one Skyscraper thread.
+; Ports keeps its existing route. Unassigned folders use the selected provider.
+[pipelineProviderRoutes]
+; NES=thegamesdb
+; GBA=screenscraper
+
+; Optional per-provider fetch process caps. The default is 1 per provider.
+; A cap of 2 requires the provider in pipelineProducerProviders.
+; Two distinct providers can run with pipelineProducers=2, pipelineOverlap=1
+; and workspace isolation enabled. Check each account's service limits first.
+[pipelineProviderCaps]
+; thegamesdb=1
+; screenscraper=1

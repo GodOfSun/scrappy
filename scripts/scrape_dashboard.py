@@ -907,7 +907,8 @@ def build_html(theme="dark", accent="cbaa0f", logo_b64=""):
                     + ((c.publishing || 0) > 0 ? ' | Publishing ' + c.publishing : '')
                     + ((c.fetch_batch || 0) > 0 ? ' | Fetch batch ' + c.fetch_batch : '')
                     + ((c.producers || 1) > 1 ? ' | Fetches ' + (c.producers_active || 0) + '/' + c.producers : '')
-                    + ((c.resumed || 0) > 0 ? ' | Resumed ' + c.resumed : '');
+                    + ((c.resumed || 0) > 0 ? ' | Resumed ' + c.resumed : '')
+                    + (d.provider_status ? ' | ' + d.provider_status : '');
                 statPhase.textContent = d.mode === 'consumer' ? 'Consumer' : 'Classic';
                 statPhase.title = 'Scraping mode';
             }
@@ -1081,7 +1082,7 @@ COUNT_KEYS = ("total", "cache_ready", "downloaded", "cache_hits", "generated", "
 STATUSES = ("idle", "preparing", "running", "stopping", "finished", "cancelled", "stopped")
 # Only these fields reach the browser; anything else in the state file
 # (configuration, credentials, future internals) is dropped.
-STRING_FIELDS = ("phase", "platform", "game", "source", "fetch_progress", "eta", "elapsed", "theme", "accent")
+STRING_FIELDS = ("phase", "platform", "game", "source", "fetch_progress", "eta", "elapsed", "theme", "accent", "provider_status")
 INT_FIELDS = ("gen_done", "gen_total", "pending_platforms", "platform_index", "platform_count")
 
 

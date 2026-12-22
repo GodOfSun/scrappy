@@ -66,7 +66,7 @@ function M.compatible(settings, provider_of)
         return M.name_safe(entry.filename)
             and entry.platform_path == first.platform_path and entry.input_folder == first.input_folder
             and entry.platform == first.platform and (entry.refresh or false) == (first.refresh or false)
-            and M.enabled(settings, provider_of(entry.platform))
+            and M.enabled(settings, provider_of(entry.platform, entry))
     end
 end
 
@@ -87,7 +87,9 @@ function M.events(requests, result)
         or result.category == "transient" or result.outcome == "cancelled"
     for _, request in ipairs(requests) do
         local outcome, category = result.outcome, result.category
-        if outcome ~= "success" and not stop then outcome, category = "failed", "batch" end
+        if outcome ~= "success" and not stop and category ~= "provider_suspended" then
+            outcome, category = "failed", "batch"
+        end
         local event = outcomes.event(request, "fetch", outcome, category, result.error)
         event.attempts, event.batch = result.attempts, #requests
         -- Saída limpa do filho (status 0, sem erro): o cache verificado depois dela, de uma ROM que não

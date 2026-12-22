@@ -50,6 +50,7 @@ function M.encode(data)
     p[#p + 1] = '"game":' .. str(data.game or "N/A")
     p[#p + 1] = '"source":' .. str(data.source or "N/A")
     p[#p + 1] = '"fetch_progress":' .. str(data.fetch_progress)
+    if data.provider_status then p[#p + 1] = '"provider_status":' .. str(data.provider_status) end
     p[#p + 1] = '"eta":' .. str(data.eta)
     p[#p + 1] = '"elapsed":' .. str(data.elapsed)
     p[#p + 1] = '"gen_done":' .. int(data.gen_done)

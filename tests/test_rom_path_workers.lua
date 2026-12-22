@@ -63,7 +63,12 @@ end
 -- Fetch a batch whose filenames are preserved verbatim despite identical parsed titles.
 local batch = {fixtures.literal[1], fixtures.literal[4], fixtures.literal[6]}
 local include = assert(paths.create_include(batch))
-engine.fetch_artwork("/mnt/sdcard/ROMS/PSP", "PSP", "psp", nil, include, false, batch)
+assert(not engine.fetch_artwork("/mnt/sdcard/ROMS/PSP", "PSP", "psp", nil, include, false, batch, nil, nil, 2, nil, "igdb"))
+assert(#channels.SKYSCRAPER_INPUT.values == 0, "missing slot must not dispatch to another worker")
+assert(engine.fetch_artwork("/mnt/sdcard/ROMS/PSP", "PSP", "psp", nil, include, false, batch, nil, nil, nil, nil, "igdb"))
+local routed = channels.SKYSCRAPER_INPUT.values[1]
+assert(routed.provider == "igdb" and routed.command:find(" -s igdb ", 1, true))
+assert(routed.command:find(" -t 1", 1, true))
 local single = {fixtures.literal[1]}
 local single_include = assert(paths.create_include(single))
 engine.fetch_artwork("/mnt/sdcard/ROMS/PSP", "PSP", "psp", nil, single_include, false, single)

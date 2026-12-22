@@ -2,6 +2,18 @@
 
 Registro compartilhado entre as changes do Scrappy. **Não executar limpeza enquanto houver um teste em execução ou resultados pendentes de análise.** Atualizar este inventário a cada novo envio ou execução de diagnóstico.
 
+## Situação atual: LIMPO (22/12/2026)
+
+Limpeza pedida pelo usuário e executada com o app fechado. As tabelas abaixo são histórico: os caminhos em `/mnt/sdcard/scrappy-*`, as cópias `ScrappyProviderBench20261221` e `ScrappyReleaseSmoke20261222` e os temporários em `/tmp` não existem mais, com estas exceções:
+
+| Caminho mantido no RG35XX | Motivo |
+|---|---|
+| `/mnt/sdcard/scrappy-lock-tests/probe-vqtal3yp/` | Origem a confirmar com o usuário antes de remover |
+| `/mnt/sdcard/scrappy-ui-backup/` | Não constava neste inventário. Contém `config.md5` e `install.tar` (backup do app de 19/12/2026, com `config.ini`) |
+| `<app>/data/checkpoints/` e `<app>/data/output/.scrappy-work/run-1/` | Dados do app principal. Há uma execução real do usuário inacabada. O formato antigo (`legacy/`) também ficou |
+
+Antes da remoção, cada pasta foi inspecionada: nenhuma ROM sem original em `/mnt/sdcard/Roms`, nenhum arquivo estranho aos testes e nenhuma referência na configuração do app principal. Os relatórios foram salvos no computador em `evidencias-rg35xx-20261222.tar`, ao lado do repositório e fora do Git, sem credenciais.
+
 ## Inventário inicial — 18/12/2026
 
 | Caminho no RG35XX | Origem / finalidade | Situação | Ação futura |
@@ -39,12 +51,12 @@ A inspeção mostra somente nomes, metadados e tamanho; não exibe conteúdo de 
 
 ## Encerramento futuro
 
-- [ ] Confirmar que não há processos de teste ativos.
-- [ ] Conferir listagem real e registrar novos caminhos.
-- [ ] Salvar relatórios/logs relevantes sem credenciais em local apropriado no projeto.
-- [ ] Conferir que cada alvo resolvido está dentro dos diretórios de testes conhecidos ou corresponde a um artefato individual de `/tmp`.
-- [ ] Solicitar confirmação para a limpeza definitiva e remover somente os caminhos aprovados.
-- [ ] Repetir inventário e registrar resultado e espaço recuperado.
+- [x] Confirmar que não há processos de teste ativos.
+- [x] Conferir listagem real e registrar novos caminhos.
+- [x] Salvar relatórios/logs relevantes sem credenciais em local apropriado no projeto.
+- [x] Conferir que cada alvo resolvido está dentro dos diretórios de testes conhecidos ou corresponde a um artefato individual de `/tmp`.
+- [x] Solicitar confirmação para a limpeza definitiva e remover somente os caminhos aprovados.
+- [x] Repetir inventário e registrar resultado e espaço recuperado.
 
 
 ## Atualização — probe de caminhos confirmado (18/12/2026)
@@ -248,6 +260,33 @@ Previstos (criados só quando o usuário executar os passos de `tests/async_publ
 - `/mnt/sdcard/scrappy-batched-fetch-tests/{config.ini.bak-20261220,skyscraper_config.ini.bak-20261220}`: backups para restaurar (cacheFolder, scraperModule, chaves do teste). Caches isolados `app-cache-size*` e `/mnt/sdcard/scrappy-resp-bench/bf-app-*`: 4.2 com o app.
 - 20/12/2026 (limpeza de `optimize-batched-rom-fetch`): apagados `app-cache-size*`, `providers-*`, `sweep-*`, `scrappy-resp-bench/bf-app-*`, `/tmp/scrappy-{bf,async}.tar`, `/tmp/bf-*` e `/tmp/resp-mon.pid`. **Pendente (app aberto):** restaurar `cataloguePath`/`romPath` do `config.ini` (sobra do prep Classic) e então apagar `scrappy-batched-fetch-tests/` (backups) e `scrappy-ui-bench/bf-smoke-classic`.
 - 20/12/2026: limpeza concluída (app fechado): `cataloguePath`/`romPath` removidos, `scrapePipelineMode = consumer` restaurado, `scrappy-batched-fetch-tests/` e `scrappy-ui-bench/bf-smoke-classic` apagados. Nada pendente desta mudança.
+
+## add-multi-provider-scheduling (21/12/2026)
+
+| Caminho no RG35XX | Conteúdo |
+|---|---|
+| `/mnt/mmc/MUOS/application/ScrappyProviderBench20261221/` | Cópia com launcher de benchmark, código de teste, configurações privadas e logs. A instalação `Scrappy` permanece separada. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/` | ROMs copiadas, caches, saídas, catálogos e métricas das rodadas. `serial/` e `paralelo/` na raiz são da tentativa lançada via SSH. `menu/` é a matriz lançada pelo menu do muOS. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-paralelo-1/` | Repetição instrumentada. Além dos resultados de benchmark, `paralelo/slow-calls.tsv` registra chamadas lentas e `paralelo/ui-thread.tsv` e `ui-thread.stacks` registram o estado da thread principal. O launcher da cópia foi configurado para essa rodada. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-present-1/` | Rodada com pilhas nativas em `paralelo/native-stacks.jsonl`, medidas das chamadas e dados da mesma amostra de ROMs. O launcher da cópia passou a iniciar esta rodada. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-present-no-overlay-1/` | Rodada com as mesmas oito ROMs e `DISABLE_HW_OVERLAY=1` definido para o processo da cópia. A cópia contém `provider_present_no_overlay.py`, que o launcher usa para esse ensaio. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-present-async-wifi-1/` | Rodada sem overlay com o verificador de Wi-Fi em um worker do LÖVE. A cópia contém `bench_wifi_async.lua`, `provider_present_async_wifi.py` e o launcher para essa rodada. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-present-planned-cache-1/` | Rodada sem overlay, Wi-Fi no worker e cache físico reaproveitado do plano. A cópia contém `provider_present_planned_cache.py` e contadores das chamadas `io.popen()` no despacho. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-ui-futex-1/` | Repetição com captura de esperas longas em toda a thread da interface. As pilhas ficam em `paralelo/ui-futex-stacks.jsonl`. O launcher usa `provider_ui_futex.py` e o coletor `ui_futex_sample.py` dentro da cópia. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-ui-futex-2/` | Segunda repetição com o mesmo coletor e oito cópias com hashes idênticos. O launcher da cópia usa `provider_ui_futex_retry.py`. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-ui-futex-large-1/` | Rodada ampliada para 24 ROMs copiadas, 12 por provedor, com manifesto `roms.sha256` e captura de futex em `paralelo/ui-futex-stacks.jsonl`. O launcher da cópia usa `provider_ui_futex_large.py`. |
+| `/mnt/sdcard/scrappy-multi-provider-scheduling-20261221/profile-ui-futex-large-serial-1/` | Comparação serial com cache frio, as mesmas 24 ROMs do paralelo e as mesmas rotas. O launcher da cópia usa `provider_ui_futex_large_serial.py`. |
+| `/tmp/scrappy-provider-scheduling-20261221.tar` e `/tmp/scrappy-provider-bench-20261221.py` | Arquivo de código transferido via SSH e automação da tentativa inicial. Somem no reboot. |
+
+Os backups `*.orig` e os arquivos de configuração dentro da cópia podem conter credenciais. Compartilhar apenas os resumos e diagnósticos filtrados. As amostras reais de ROM foram apenas lidas e copiadas.
+
+### Smoke de release (22/12/2026)
+
+| Caminho no RG35XX | Conteúdo |
+|---|---|
+| `/mnt/mmc/MUOS/application/ScrappyReleaseSmoke20261222/` | Cópia isolada com `lib/`, `scenes/` e `helpers/` iguais ao repositório, mais `release_smoke.py` e `release_smoke_driver.lua`. Pode conter credenciais. |
+| `/mnt/sdcard/scrappy-release-smoke-20261222/` | Quatro ROMs copiadas, `base/` (configurações de partida, com credenciais), `runner.log` e `run-161055/` (35/35). |
+| `/tmp/scrappy-release-smoke.tar` e `/tmp/smoke-init/` | Pacote e scripts de preparação. Somem no reboot. |
 
 ## add-parallel-scrape-producers (20/12/2026)
 

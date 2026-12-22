@@ -3,7 +3,7 @@
 # Roda NO aparelho (shell SSH do muOS). Executado em 20/12/2026: resultados em tests/parallel_producers_trace.md.
 #
 #   sh /tmp/parallel_producers_bench.sh subset <pasta> <n>                 copia n ROMs reais (só leitura) para uma pasta isolada
-#   sh /tmp/parallel_producers_bench.sh prep <nome> <1|2> <lote> <provedor> <pastaA> <pastaB>   (app FECHADO)
+#   sh /tmp/parallel_producers_bench.sh prep <nome> <1|2> <lote> <provedor> <pastaA> <pastaB> [provedorB]   (app FECHADO)
 #   sh /tmp/parallel_producers_bench.sh mon <nome>                         (2º SSH, antes do Start; Ctrl+C depois do resumo)
 #   sh /tmp/parallel_producers_bench.sh collect <nome>                     (depois do resumo na tela)
 #   sh /tmp/parallel_producers_bench.sh report <nome> [<nome> ...]
@@ -57,15 +57,24 @@ subset() {
 }
 
 prep() {
-    name=$1; producers=$2; batch=$3; provider=$4; fa=$5; fb=$6
+    name=$1; producers=$2; batch=$3; provider=$4; fa=$5; fb=$6; provider_b=$7
     [ -n "$name" ] && [ -n "$producers" ] && [ -n "$batch" ] && [ -n "$provider" ] && [ -n "$fa" ] && [ -n "$fb" ] ||
         die "uso: prep <nome> <1|2> <lote> <provedor> <pastaA> <pastaB>"
     [ "$producers" = 1 ] || [ "$producers" = 2 ] || die "produtores deve ser 1 ou 2"
+    if [ -n "$provider_b" ]; then
+        case "$provider:$provider_b" in
+            screenscraper:screenscraper|screenscraper:thegamesdb|screenscraper:igdb|thegamesdb:screenscraper|thegamesdb:thegamesdb|thegamesdb:igdb|igdb:screenscraper|igdb:thegamesdb|igdb:igdb) ;;
+            *) die "provedor desconhecido" ;;
+        esac
+        [ "$batch" = 1 ] || die "use lote 1 no primeiro teste com rotas explícitas"
+        [ -n "$APP" ] && [ "$APP" != /run/muos/storage/application/Scrappy/.scrappy ] || die "use uma instalação isolada"
+        [ "$fa" != "$fb" ] || die "use duas pastas diferentes"
+    fi
     pidof love >/dev/null && die "feche o Scrappy antes (config.ini é regravado pelo app)"
     [ -d "$OUT/roms/$fa" ] && [ -d "$OUT/roms/$fb" ] || die "rode antes: subset $fa <n> e subset $fb <n>"
     d=$OUT/$name
     [ -d "$d" ] && die "$d já existe; use outro nome (cache frio por execução)"
-    mkdir -p "$d/catalogue" "$d/cache" || die "não criou $d"
+    mkdir -p "$d/catalogue" "$d/cache" "$d/output" || die "não criou $d"
     cd "$APP" || die "instalação não encontrada"
     mkdir -p "$OUT"
     [ -f "$OUT/config.ini.orig" ] || cp config.ini "$OUT/config.ini.orig"
@@ -73,7 +82,14 @@ prep() {
     set_key main scrapePipelineMode consumer config.ini
     set_key main pipelineOverlap 1 config.ini
     set_key main pipelineProducers "$producers" config.ini
-    set_key main pipelineProducerProviders "$provider" config.ini
+    if [ -n "$provider_b" ]; then
+        set_key pipelineProviderRoutes "$fa" "$provider" config.ini
+        set_key pipelineProviderRoutes "$fb" "$provider_b" config.ini
+        set_key pipelineProviderCaps "$provider" 1 config.ini
+        set_key pipelineProviderCaps "$provider_b" 1 config.ini
+    else
+        set_key main pipelineProducerProviders "$provider" config.ini
+    fi
     set_key main pipelineFetchBatchSize "$batch" config.ini
     set_key main pipelineFetchBatchProviders "$provider" config.ini
     set_key main pipelineProducerBatches 0 config.ini
@@ -94,38 +110,52 @@ prep() {
     set_key platformsSelected "$fa" 1 config.ini
     set_key platformsSelected "$fb" 1 config.ini
     set_cache_folder skyscraper_config.ini "$d/cache"
+    set_key main gameListFolder "\"$d/output\"" skyscraper_config.ini
     printf 'producers=%s\nbatch=%s\nprovider=%s\nfolderA=%s\nfolderB=%s\n' "$producers" "$batch" "$provider" "$fa" "$fb" > "$d/params"
+    if [ -n "$provider_b" ]; then printf 'providerB=%s\n' "$provider_b" >> "$d/params"; fi
     (cd "$OUT/roms/$fa" && ls -1 | while IFS= read -r f; do md5sum "$f"; done) > "$d/sources.before"
     (cd "$OUT/roms/$fb" && ls -1 | while IFS= read -r f; do md5sum "$f"; done) >> "$d/sources.before"
     echo "PRONTO: $name (produtores=$producers, lote=$batch, provedor=$provider, $fa + $fb, cache frio em $d/cache)"
     echo "Abra o Scrappy (modo Consumer), escolha o template e Start. Confira no log: 'Producers: N (requested M)'."
 }
 
-cpu_sample() { awk '/^cpu /{t=0; for(i=2;i<=NF;i++) t+=$i; print t, $5+$6}' /proc/stat; }
+cpu_sample() { awk '/^cpu /{t=0; for(i=2;i<=9;i++) t+=$i; print t, $5+$6, $6}' /proc/stat; }
 rss() { awk '/^VmRSS:/{print $2}' "/proc/$1/status" 2>/dev/null; }
+psi_sample() { awk '/^some/{for(i=2;i<=NF;i++) if ($i ~ /^avg10=/) {sub(/avg10=/, "", $i); print $i}}' "$1" 2>/dev/null; }
 
 # 1 s: CPU, RAM disponível, swap livre, pressão de memória (se existir), RSS do app e de todo o motor.
 mon() {
     [ -n "$1" ] || die "uso: mon <nome>"
     d=$OUT/$1; mkdir -p "$d"; f=$d/res.csv
-    echo "time,cpu_pct,mem_avail_mb,swap_free_mb,psi_some_avg10,love_rss_kb,sky_rss_kb,sky_procs" > "$f"
-    s=$(cpu_sample); pt=${s% *}; pi=${s#* }
+    echo "time,cpu_pct,mem_avail_mb,swap_free_mb,psi_some_avg10,love_rss_kb,sky_rss_kb,sky_procs,iowait_pct,psi_io_avg10,screenscraper_procs,thegamesdb_procs,igdb_procs" > "$f"
+    read -r pt pi pw <<EOF
+$(cpu_sample)
+EOF
     echo "Monitorando em $f (Ctrl+C depois do resumo final)"
     while :; do
         sleep 1
-        s=$(cpu_sample); t=${s% *}; i=${s#* }
-        dt=$((t - pt)); di=$((i - pi)); pt=$t; pi=$i
+        read -r t i w <<EOF
+$(cpu_sample)
+EOF
+        dt=$((t - pt)); di=$((i - pi)); dw=$((w - pw)); pt=$t; pi=$i; pw=$w
         cpu=0; [ "$dt" -gt 0 ] && cpu=$(( (dt - di) * 100 / dt ))
+        io=0; [ "$dt" -gt 0 ] && io=$(( dw * 100 / dt ))
         avail=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)
         swap=$(awk '/^SwapFree:/{printf "%d", $2/1024}' /proc/meminfo)
-        psi=$(awk '/^some/{for(i=1;i<=NF;i++) if ($i ~ /^avg10=/) {sub(/avg10=/, "", $i); print $i}}' /proc/pressure/memory 2>/dev/null)
+        psi=$(psi_sample /proc/pressure/memory)
+        psi_io=$(psi_sample /proc/pressure/io)
         lp=$(pidof love | awk '{print $1}'); lr=0
         [ -n "$lp" ] && lr=$(rss "$lp")
-        sr=0; sp=0
+        sr=0; sp=0; ss=0; tg=0; ig=0
         for p in $(pidof Skyscraper Skyscraper.aarch64 2>/dev/null); do
             sp=$((sp + 1)); r=$(rss "$p"); sr=$((sr + ${r:-0}))
+            case $(tr '\000' '\n' < "/proc/$p/cmdline" 2>/dev/null | awk 'flag {print; exit} $0 == "-s" {flag=1}') in
+                screenscraper) ss=$((ss + 1)) ;;
+                thegamesdb) tg=$((tg + 1)) ;;
+                igdb) ig=$((ig + 1)) ;;
+            esac
         done
-        echo "$(date +%T),$cpu,$avail,$swap,${psi:--},${lr:-0},$sr,$sp" >> "$f"
+        echo "$(date +%T),$cpu,$avail,$swap,${psi:--},${lr:-0},$sr,$sp,$io,${psi_io:--},$ss,$tg,$ig" >> "$f"
     done
 }
 
@@ -174,12 +204,17 @@ metrics() {
         /\(scrappy\) (Completed|Finished with issues|Partial run)/ { end = secs($1); line = $0; sub(/.*\(scrappy\) /, "", line); res = line }
         END { if (start && end) { if (end < start) end += 86400; print "duration_s=" end - start; print "result=" res } else print "duration_s=?" }' "$d/run.log"
     echo "fetch_runs_completed=$(grep -c '\[fetch\] ---- Resource gathering run completed' "$d/run.log")"
+    awk '/\(scrappy\) Fetch provider / { n[$5]++ } END { for (p in n) print "fetch_dispatches", p, n[p] }' "$d/run.log"
     awk '/\(scrappy\) Platform [0-9]+ of [0-9]+:/ { print "platform_mark " $1 " " $4 " " $5 " " $6 }' "$d/run.log" | head -8
     awk -F, 'NR > 1 { n++; c += $2; if ($2 > mc) mc = $2; if (min == "" || $3 < min) min = $3; if (smin == "" || $4 < smin) smin = $4
                       if ($6 > ml) ml = $6; if ($7 > ms) ms = $7; if ($8 > mp) mp = $8; if ($6 + $7 > mt) mt = $6 + $7 }
              END { printf "cpu_avg_pct=%d\ncpu_peak_pct=%d\nmem_avail_min_mb=%d\nswap_free_min_mb=%d\nlove_rss_peak_mb=%d\nengine_rss_peak_mb=%d\nsky_procs_peak=%d\ntotal_rss_peak_mb=%d\n",
                    n ? c / n : 0, mc, min, smin, ml / 1024, ms / 1024, mp, mt / 1024 }' "$d/res.csv" 2>/dev/null
     echo "psi_some_avg10_max=$(awk -F, 'NR > 1 && $5 != "-" { if ($5 + 0 > m) m = $5 + 0 } END { print m + 0 }' "$d/res.csv" 2>/dev/null)"
+    awk -F, 'NR > 1 && NF >= 13 { if ($9 > w) w=$9; if ($10 != "-" && $10+0 > io) io=$10+0;
+        if ($11 > s) s=$11; if ($12 > t) t=$12; if ($13 > i) i=$13;
+        if (($11>0)+($12>0)+($13>0) > 1) overlap++ }
+        END { printf "iowait_peak_pct=%d\npsi_io_avg10_peak=%.2f\nprovider_peaks=%d/%d/%d\nmixed_overlap_samples=%d\n", w, io, s, t, i, overlap }' "$d/res.csv" 2>/dev/null
     cat "$d/sources.result" "$d/cache.xml.result" 2>/dev/null
     echo "catalogue_files=$(wc -l < "$d/catalogue.md5")"
 }

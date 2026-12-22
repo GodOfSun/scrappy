@@ -66,6 +66,9 @@ local function execute(request)
             if socket.sleep then socket.sleep(0.25) end
         end
     end, is_cancelled)
+    if request.provider_scheduling and result.provider_rejection then
+        result.outcome, result.category = "pending", "provider_suspended"
+    end
     return result
 end
 
@@ -97,7 +100,10 @@ local function execute_batch(input, files)
         result = execute(run)
     end
     local events, stop = FetchBatch.events(requests, result)
-    for _, event in ipairs(events) do emit(event) end
+    for _, event in ipairs(events) do
+        event.fetch_attempted = result.exit_code ~= nil and result.exit_code < 126
+        emit(event)
+    end
     if stop then blocked_run = input.run_id; stop_siblings(input.run_id, result.category) end
     log.write(string.format("[fetch] Fetch batch finished: %d ROMs (%s, %s)", #files, tostring(input.platform),
         tostring(result.outcome)), "skyscraper")
@@ -145,6 +151,7 @@ while true do
             end
             local event = outcomes.event(request, "fetch", result.outcome, result.category, result.error, result.title)
             event.attempts = result.attempts
+            event.fetch_attempted = result.exit_code ~= nil and result.exit_code < 126
             if input.run_id then
                 emit(event)
             else
