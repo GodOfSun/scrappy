@@ -20,21 +20,23 @@ O desenvolvimento foi auxiliado por IA e organizado com OpenSpec para tornar req
 
 - Tratamento de nomes de ROMs problemáticos, isolamento de falhas e verificação individual de resultados.
 - Modo Consumer opcional, com filas limitadas, exclusão mútua por cache e separação entre obtenção, geração e publicação de artes.
-- Consolidação incremental, checkpoints persistentes por plataforma, cancelamento seguro e retomada.
-- Indicadores de progresso, dashboard e melhorias de responsividade; publicação assíncrona e workspaces isolados do motor.
+- Consolidação incremental, checkpoints persistentes por plataforma e cancelamento seguro. Ao retomar, a fila principal segue com as ROMs pendentes e oferece uma nova tentativa só para as falhas registradas ao final.
+- Indicadores de progresso e ETA na janela de raspagem e no dashboard. O ETA usa resultados confirmados da execução atual.
+- Publicação assíncrona de artes e workspaces isolados do motor.
 - Busca de ROMs em lotes, opcional por provedor, e até dois produtores opcionais para caches distintos.
+- Provedor configurável por plataforma no modo Consumer.
 - Testes automatizados e validação no RG35XX com muOS, incluindo uma simulação sem rede de 15.000 itens.
 
 ### Estado da versão
 
-Primeira pré-release independente, com o modo Classic como padrão e Consumer opcional. O Consumer utiliza um produtor por padrão; processamento em lote e dois produtores exigem configuração explícita. O teste com dois motores reduziu o tempo médio de 84 s para 68 s em um cenário pequeno com TheGamesDB, mas causou pausas de até 11,6 s na interface. Portanto, dois produtores continuam experimentais. O ganho de lotes depende do provedor; somente TheGamesDB foi exercitado em lote online através do aplicativo. IGDB e ScreenScraper foram testados em sondas do motor, mas ainda precisam dessa validação no aplicativo.
+O modo Classic é o padrão. O Consumer usa um produtor por padrão e permite configurar lotes e dois produtores. Dois produtores continuam experimentais e podem causar pausas na interface. A busca em lotes online pelo aplicativo foi validada com TheGamesDB.
 
 Não há distribuição automática de trabalho entre provedores nem fallback automático nesta versão. Não foi realizada uma execução integral das mais de 15 mil ROMs. Outros dispositivos e versões de muOS não foram validados por este fork.
 
 ### Instalação
 
 1. Faça backup de sua configuração, cache, checkpoints e catálogo de artes.
-2. Baixe o pacote completo `.muxapp` em [Releases deste fork](https://github.com/GodOfSun/scrappy/releases), quando publicado (não baixe o ZIP do código-fonte).
+2. Em [Releases deste fork](https://github.com/GodOfSun/scrappy/releases), baixe o pacote completo `.muxapp` para uma instalação nova ou o pacote `_update.muxapp` para atualizar o fork.
 3. Copie o pacote para `/mnt/mmc/MUOS/ARCHIVE` e instale-o pelo **Archive Manager** do muOS.
 4. Abra **Scrappy** na seção de aplicativos. As duas versões usam o mesmo nome e diretório de instalação; não instale uma sobre a outra sem backup.
 5. Consulte o [FAQ](FAQ.md), o [exemplo de configuração](config.ini.example) e a [documentação de artes do muOS](https://muos.dev/installation/artwork).
@@ -69,21 +71,23 @@ Development was AI-assisted and organized through OpenSpec to make requirements,
 
 - Safer ROM filename handling, fault isolation and individual outcome verification.
 - Optional Consumer mode with bounded queues, cache exclusion and separate artwork fetching, generation and publication.
-- Incremental consolidation, persistent per-platform checkpoints, safe cancellation and resume.
-- Progress indicators, dashboard and improved responsiveness; asynchronous publication and isolated engine workspaces.
+- Incremental consolidation, persistent per-platform checkpoints and safe cancellation. On resume, the main queue continues with pending ROMs and offers to retry only recorded failures at the end.
+- Progress indicators and an ETA in the scraping window and dashboard. The estimate uses confirmed results from the current run.
+- Asynchronous artwork publishing and isolated engine workspaces.
 - Opt-in per-provider ROM batching and up to two optional producers for distinct caches.
+- Configurable per-platform providers in Consumer mode.
 - Automated tests and RG35XX/muOS validation, including a 15,000-item offline scheduler simulation.
 
 ### Release status
 
-First independent pre-release, with Classic mode as the default and Consumer as an option. Consumer defaults to one producer; batching and two producers require explicit configuration. Two engines reduced mean runtime from 84 s to 68 s in a small TheGamesDB workload, but caused UI stalls of up to 11.6 s. Two producers therefore remain experimental. Batching benefits vary by provider; only TheGamesDB has been exercised with online batches through the app. IGDB and ScreenScraper were tested through engine probes but still need that app-level validation.
+Classic is the default. Consumer defaults to one producer and supports opt-in batching and two producers. Two producers remain experimental and can cause UI stalls. Online batching through the app was verified with TheGamesDB.
 
 Automatic cross-provider scheduling and fallback are not included. A full run of the 15,000-plus ROM collection has not been completed, and other handhelds or muOS versions have not been validated by this fork.
 
 ### Installation
 
 1. Back up your configuration, cache, checkpoints and artwork catalogue.
-2. Download the full `.muxapp` package from [this fork's Releases](https://github.com/GodOfSun/scrappy/releases), once published (not the source-code ZIP).
+2. From [this fork's Releases](https://github.com/GodOfSun/scrappy/releases), download the full `.muxapp` for a fresh installation or the `_update.muxapp` to upgrade the fork.
 3. Copy it to `/mnt/mmc/MUOS/ARCHIVE`, then install it using muOS **Archive Manager**.
 4. Open **Scrappy** in Applications. Both versions use the same application name and installation directory; do not install one over the other without a backup.
 5. See the [FAQ](FAQ.md), [configuration example](config.ini.example) and [muOS artwork documentation](https://muos.dev/installation/artwork).
