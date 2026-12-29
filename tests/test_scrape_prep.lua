@@ -627,4 +627,43 @@ do
     assert(status == "done" and m:snapshot().phase_discovery, "fases medidas")
 end
 
+-- A stopped job resumes in-flight ROMs and defers terminal failures in both modes.
+do
+    local Journal = require("lib.scrape_checkpoint")
+    local Resume = require("lib.scrape_resume")
+    local disk = require("tests.support.memory_fs").new()
+    local failed, in_flight = "/roms/SNES/Mario.sfc", "/roms/SNES/Zelda.sfc"
+    local function open_job()
+        local journal = Journal.new("retry-checkpoint", disk)
+        local summary, warning = journal:load()
+        return assert(Resume.start(journal, Resume.decide(summary, warning, "test-profile"), "test-profile"))
+    end
+    local function prepare(job, pipeline, retry_sources)
+        local ctx = make_ctx(fixture(), {checkpoint = job, pipeline = pipeline, retry_sources = retry_sources})
+        local status, plan = run(Prep.controller({clock = clock}), function(c) return Prep.plan(ctx, c) end)
+        assert(status == "done")
+        return plan
+    end
+    local job = open_job()
+    prepare(job, false)
+    assert(job:phase(failed, "failed"))
+    assert(job:phase(in_flight, "generating"))
+    assert(job:close(false))
+    for _, pipeline in ipairs({false, true}) do
+        job = open_job()
+        local plan = prepare(job, pipeline)
+        assert(plan.map[failed].outcome == "failed")
+        assert(plan.map[in_flight].outcome == nil)
+        for _, group in ipairs(plan.platforms) do
+            for _, entry in ipairs(group.game_list) do assert(entry.source_path ~= failed) end
+        end
+        job:discard()
+        job = open_job()
+        plan = prepare(job, pipeline, {[failed] = true})
+        assert(plan.tasks == 1 and #plan.adds == 1 and plan.map[failed].outcome == nil)
+        assert(plan.map[in_flight] == nil)
+        job:discard()
+    end
+end
+
 print("test_scrape_prep: OK")

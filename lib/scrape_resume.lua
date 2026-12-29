@@ -104,6 +104,7 @@ function M.classify(row, source_attrs, info)
     if not has_source or not source_attrs or row.size ~= source_attrs.size or row.mtime ~= source_attrs.modtime then
         return has_source and "changed" or (row.phase == "consolidated" and "repair" or "pending")
     end
+    if row.phase == "failed" then return "failed" end
     if row.phase ~= "consolidated" then return "pending" end
     for _, out in pairs(row.outputs or {}) do
         local i = info(out.path)
@@ -182,16 +183,17 @@ function Job:platform(folder)
     return P
 end
 
--- Registra uma ROM planejada e devolve "skip", "repair", "changed" ou "pending".
+-- Registra uma ROM e classifica o trabalho restante, inclusive falhas anteriores.
 -- folder: pasta da plataforma; name: caminho da ROM relativo a ela (a chave).
 -- As linhas do arquivo anterior que nenhuma ROM atual reclamar somem na
 -- próxima gravação da plataforma (ROM removida).
-function Job:plan(source, platform, cache, attrs, folder, name)
+function Job:plan(source, platform, cache, attrs, folder, name, retry_failed)
     folder, name = folder or platform, name or source
     local P = self:platform(folder)
     local previous = P.previous[name]
     if previous then P.previous[name] = nil end
     local verdict = previous and M.classify(previous, attrs, self.info) or "pending"
+    if verdict == "failed" and retry_failed then verdict = "pending" end
     local replaced = P.rows[name]
     if replaced then
         P.total = P.total - 1
@@ -200,6 +202,8 @@ function Job:plan(source, platform, cache, attrs, folder, name)
     if verdict == "skip" then
         P.rows[name] = previous
         P.done = P.done + 1
+    elseif verdict == "failed" then
+        P.rows[name] = previous
     else
         P.rows[name] = {name = name, size = attrs and attrs.size, mtime = attrs and attrs.modtime,
             phase = "pending", attempt = previous and previous.attempt or 0}
@@ -251,7 +255,7 @@ local function row_of(self, source)
     return ref[1].rows[ref[2]], ref[1]
 end
 
--- Fases em andamento: só em memória até a próxima gravação agrupada.
+-- Falhas terminais saem no próximo flush; fases em andamento são agrupadas.
 function Job:phase(source, phase)
     local row, P = row_of(self, source)
     if not row or row.phase == "consolidated" then return false end
@@ -259,7 +263,7 @@ function Job:phase(source, phase)
         "Use cache_ready/consolidated for verified phases")
     if phase == "generating" then row.attempt = row.attempt + 1 end
     row.phase, row.outputs = phase, nil
-    P.soft = true
+    if phase == "failed" then P.verified = true else P.soft = true end
     return true
 end
 
@@ -378,7 +382,7 @@ function Job:discard()
 end
 
 function Job:counts()
-    local c = {skip = 0, repair = 0, changed = 0, pending = 0}
+    local c = {skip = 0, repair = 0, changed = 0, pending = 0, failed = 0}
     for _, v in pairs(self.decisions) do c[v] = c[v] + 1 end
     return c
 end

@@ -103,4 +103,11 @@ c.producers_active = 0
 assert(Progress.lines(c).cache:find("Fetches: 0/2", 1, true), "produtores ociosos continuam visíveis")
 assert(Progress.fraction(Progress.counts({})) == 0, "contagem de produtores não afeta a conclusão")
 
+-- Resumed work and preparation-time skips do not contribute to current throughput.
+assert(Progress.eta({pending = 10}, 20, 10) == nil)
+assert(Progress.eta({pending = 8}, 0, 10) == nil)
+assert(Progress.eta({pending = 8}, 20, 10) == 80)
+assert(Progress.eta({pending = 5}, 20, 10) == 20)
+assert(Progress.eta({pending = 0}, 20, 10) == 0)
+
 print("test_scrape_progress: OK")

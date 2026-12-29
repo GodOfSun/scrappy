@@ -6,7 +6,7 @@ local sem_ver = {
     major = 8,
     minor = 0,
     patch = 7,
-    extra = "godofsun.1"
+    extra = "godofsun.3"
 }
 
 _G.version = (function()

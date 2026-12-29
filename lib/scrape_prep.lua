@@ -214,10 +214,11 @@ function M.plan(ctx, ctl)
             for _, rom in ipairs(roms) do
                 local game_title = ctx.get_filename(rom)
                 local source_path = ctx.source_of(platform_path, rom)
+                local retry = ctx.retry_sources and ctx.retry_sources[source_path]
                 if seen_sources[source_path] or plan.map[source_path] then goto continue_rom end
                 seen_sources[source_path] = true
 
-                if ctx.missing_only then
+                if ctx.missing_only and not ctx.retry_sources then
                     local needs_scraping = false
                     for _, is_missing in pairs(ctx.missing_types(dest, game_title)) do
                         if is_missing then needs_scraping = true; break end
@@ -227,22 +228,30 @@ function M.plan(ctx, ctl)
 
                 if ctx.checkpoint then
                     local verdict = ctx.checkpoint:plan(source_path, dest, ctx.cache_key(dest),
-                        ctx.rom_attributes(source_path), src, rom)
-                    if verdict == "skip" then
+                        ctx.rom_attributes(source_path), src, rom, retry)
+                    if ctx.retry_sources and not retry then goto continue_rom end
+                    if verdict == "skip" or verdict == "failed" then
+                        local resumed = verdict == "skip"
                         local entry = {
                             title = game_title, game_file = rom, filename = rom,
                             source_path = source_path, platform_path = platform_path,
-                            input_folder = src, platform = dest, skipped = true, resumed = true,
-                            outcome = "skipped", reason = "Resumed: verified catalogue output unchanged"
+                            input_folder = src, platform = dest, skipped = resumed, resumed = resumed,
+                            outcome = resumed and "skipped" or "failed",
+                            reason = resumed and "Resumed: verified catalogue output unchanged" or "Previous scrape failed"
                         }
                         plan.map[source_path] = entry
                         plan.adds[#plan.adds + 1] = {entry = entry, cache = ctx.cache_key(dest), cached = true}
-                        plan.resumed = plan.resumed + 1
+                        if resumed then
+                            plan.resumed = plan.resumed + 1
+                        else
+                            plan.failed[#plan.failed + 1] = source_path
+                        end
                         goto continue_rom
                     elseif verdict ~= "pending" then
                         ctx.log(string.format("Checkpoint: %s needs %s", source_path, verdict))
                     end
                 end
+                if ctx.retry_sources and not retry then goto continue_rom end
 
                 do
                     local cached_res = ctx.cache_lookup(dest, source_path)

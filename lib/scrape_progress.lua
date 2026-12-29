@@ -52,6 +52,14 @@ function M.fraction(c)
     return (c.total - c.pending) / c.total
 end
 
+-- Throughput of terminal ROM results observed in the current run.
+function M.eta(c, elapsed, initial_pending)
+    if c.pending == 0 then return 0 end
+    local settled = initial_pending - c.pending
+    if settled <= 0 or elapsed <= 0 or elapsed >= math.huge or elapsed ~= elapsed then return nil end
+    return elapsed * (c.pending / settled)
+end
+
 -- Linhas curtas para a janela de scraping (640x480; o label trunca o excesso).
 function M.lines(c, status)
     local work = c.total - c.resumed

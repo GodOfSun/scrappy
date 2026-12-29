@@ -74,7 +74,7 @@ local dashboard_server_ip = nil
 local dashboard_write_timer = 0
 local dashboard_state_file = "/tmp/scrappy_dashboard.json"
 local dashboard_fetch_progress = "0/0"
-local dashboard_eta = "Calculating..."
+local dashboard_eta = "Waiting for results"
 local dashboard_elapsed = "00:00"
 local dashboard_log_lines = {}
 local dashboard_cached_ip = nil -- Cached before scraping starts to avoid blocking network probe
@@ -318,6 +318,17 @@ end
 local function refresh_progress_ui()
     if not scraping_window or not state.ledger then return end
     local c = metrics:measure("progress_counts", progress_counts)
+    if state.scraping and state.scrape_started_at then
+        local elapsed = love.timer.getTime() - state.scrape_started_at
+        dashboard_elapsed = format_time(elapsed)
+        local eta = not state.stopping and Progress.eta(c, elapsed, state.initial_pending)
+        dashboard_eta = eta and format_time(eta) or "Waiting for results"
+        local label = scraping_window ^ "eta_label"
+        if label then
+            local phase = state.fetch_phase and "Fetching" or "Generating"
+            label.text = string.format("Phase: %s | Elapsed: %s | ETA: %s", phase, dashboard_elapsed, dashboard_eta)
+        end
+    end
     local lines = Progress.lines(c, state.stopping and "stopping" or nil)
     local ui_cache, ui_output = scraping_window ^ "fetch_progress", scraping_window ^ "progress"
     local ui_outcome = scraping_window ^ "outcome"
@@ -489,6 +500,7 @@ end
 
 -- finished = true só no fim normal; parada/cancelamento deixa o job retomável.
 local function close_checkpoint(finished)
+    state.scrape_started_at = nil
     if not state.checkpoint then return end
     local ok, err = metrics:measure("checkpoint_close", state.checkpoint.close, state.checkpoint, finished)
     if not ok then log.write("Checkpoint write failed: " .. tostring(err)) end
@@ -569,12 +581,12 @@ end
 -- choice (do popup de recuperação): "resume" | "fresh" | "restart" | nil.
 -- Só abre o job em memória (nada é gravado); quem chama o instala em
 -- state.checkpoint quando o plano fica pronto ou o descarta (Job:discard).
-local function open_checkpoint(choice, settings, routes)
+local function open_checkpoint(choice, settings, routes, retry_sources)
     local journal = checkpoint_journal()
     local loaded, warning = journal:load()
     local profile = output_profile(routes)
     local decision = Resume.decide(loaded, warning, profile,
-        {resume = not settings or settings.resume})
+        {resume = retry_sources ~= nil or not settings or settings.resume})
     if decision.reason then log.write("Checkpoint: " .. decision.reason) end
     if decision.action == "decision" then
         -- Nunca uma retomada sem qualificação: re-planeja do zero (nada é
@@ -892,7 +904,7 @@ end
 -- objetos locais; nada chega ao ledger/pipeline instalados nem ao motor.
 local function prepare_run(ctl, run)
     ctl:set_phase("checkpoint")
-    prep_job = open_checkpoint(run.choice, run.settings, run.provider_plan)
+    prep_job = open_checkpoint(run.choice, run.settings, run.provider_plan, run.retry_sources)
     ctl:tick()
 
     -- Cache do Skyscraper: leitura no worker, parse fatiado, índice instalado
@@ -924,6 +936,7 @@ local function prepare_run(ctl, run)
         get_filename = utils.get_filename, source_of = rom_paths.source,
         missing_only = run.missing_only,
         missing_types = function(dest, title) return get_missing_media_types(dest, title, required) end,
+        retry_sources = run.retry_sources,
         checkpoint = prep_job, cache_key = cache_key_for, rom_attributes = rom_attributes,
         cache_lookup = function(dest, source)
             -- A title or basename hit is not evidence that this physical ROM was cached.
@@ -972,6 +985,7 @@ local function install_plan(run, result)
     -- privados por slot quando processos podem se sobrepor (engineWorkspaces).
     skyscraper.begin_bulk(run.settings, user_config:read("main", "engineWorkspaces"))
     state.checkpoint = result.job
+    state.retrying_failed = run.retry_sources ~= nil
     state.platform_index, state.platform_count, state.platform_folder = 0, 0, nil
     if result.job then
         local order = Prep.work_order(plan)
@@ -1070,7 +1084,8 @@ local function install_plan(run, result)
         metrics_begin("run " .. tostring(run.settings.mode))
         state.scraping = true
         state.fetch_phase = true
-        state.phase_start_time = love.timer.getTime()
+        state.scrape_started_at = love.timer.getTime()
+        state.initial_pending = progress_counts().pending
         -- NOTE: Do NOT clear queued_games here - it may have been populated above for cached platforms
 
         -- If no platforms need fetching, go straight to generation
@@ -1104,7 +1119,7 @@ end
 -- Main function to scrape selected platforms: validações baratas aqui; o
 -- trabalho caro vai para a preparação incremental (prep_ctl), que mostra a
 -- janela já no primeiro quadro.
-local function scrape_platforms(recovery_choice, keep_metrics)
+local function scrape_platforms(recovery_choice, keep_metrics, retry_sources)
     if prep_ctl:busy() or state.scraping or state.stopping then
         log.write("Start ignored: a run is already preparing, running or stopping")
         return
@@ -1207,6 +1222,7 @@ local function scrape_platforms(recovery_choice, keep_metrics)
     for src, dest in utils.orderedPairs(platforms or {}) do ordered[#ordered + 1] = {src = src, dest = dest} end
     local run = {
         run_id = state.run_id, choice = recovery_choice, settings = settings,
+        retry_sources = retry_sources,
         platforms = ordered, selected = selected_platforms or {},
         provider_plan = provider_plan,
         load_cache = settings.mode == "consumer" or user_config:read("main", "parseCache") == "1",
@@ -1244,6 +1260,10 @@ function write_dashboard_state(extra)
         local lines = Prep.lines(prep_ctl, prep_ctl.state == "stopping")
         data.status = prep_ctl.state == "stopping" and "stopping" or "preparing"
         data.phase = data.phase or "preparing"
+        data.eta = data.eta or "Waiting for results"
+        if state.prep_started_at then
+            data.elapsed = data.elapsed or format_time(love.timer.getTime() - state.prep_started_at)
+        end
         data.platform = data.platform or lines.cache
         data.game = data.game or lines.output
     end
@@ -1321,8 +1341,6 @@ local function toggle_dashboard_server()
         os.remove(dashboard_state_file)
         dashboard_log_lines = {}
         dashboard_fetch_progress = "0/0"
-        dashboard_eta = "Calculating..."
-        dashboard_elapsed = "00:00"
         log.write("Dashboard server stopped")
         return
     end
@@ -1460,10 +1478,49 @@ local function request_stop()
     if dashboard_server_running then write_dashboard_state() end
 end
 
+local function complete_scrape()
+    local retry_sources = {}
+    if not state.retrying_failed then
+        for source, entry in pairs(state.ledger.entries) do
+            local published = state.consolidation and state.consolidation.results[source]
+            if entry.outcome == "failed" or (published and published.status ~= "consolidated") then
+                retry_sources[source] = true
+            end
+        end
+    end
+    local offer_retry = next(retry_sources) ~= nil
+    local pending = progress_counts().pending
+    if state.scrape_started_at then
+        dashboard_elapsed = format_time(love.timer.getTime() - state.scrape_started_at)
+        dashboard_eta = pending == 0 and format_time(0) or "Waiting for results"
+    end
+    if offer_retry then
+        checkpoint_flush(true)
+        state.scrape_started_at = nil
+    else
+        close_checkpoint(true)
+    end
+    state.scraping = false
+    if dashboard_server_running then write_dashboard_state({finished = true}) end
+    scraping_window.visible = false
+    state.log = {}
+    local log_label = scraping_window ^ "scraping_log"
+    if log_label then log_label.text = "" end
+    state.run_status = "finished"
+    metrics:report("finished")
+    local summary = summary_text("finished")
+    log_run_summary("finished")
+    if offer_retry then
+        recovery_prompt = {kind = "retry", sources = retry_sources, summary = summary}
+        recovery_fade = 0
+    else
+        show_info_window("Finished scraping", summary)
+    end
+end
+
 -- Consolidates and transitions to generation phase, dividing work into chunks for thread workers
 function start_generation_phase()
     state.fetch_phase = false
-    state.phase_start_time = love.timer.getTime()
     print(string.format("==== STARTING GENERATION PHASE ===="))
 
     log.write(string.format("Transitioning to GENERATION PHASE with %d remaining ROMs", state.tasks))
@@ -1497,24 +1554,7 @@ function start_generation_phase()
 
     -- If sync resulted in 0 tasks, finish immediately
     if state.tasks == 0 then
-        log.write("No tasks to process, finishing scrape")
-        state.scraping = false
-        if scraping_window then
-            scraping_window.visible = false
-        end
-        state.log = {}
-        if scraping_window then
-            local scraping_log = scraping_window ^ "scraping_log"
-            if scraping_log then
-                scraping_log.text = ""
-            end
-        end
-
-        close_checkpoint(true)
-        state.run_status = "finished"
-        metrics:report("finished")
-        show_info_window("Finished scraping", summary_text("finished"))
-        log_run_summary("finished")
+        complete_scrape()
     end
 end
 
@@ -1539,24 +1579,10 @@ local function verify_pipeline_cache(entry)
     return resources ~= nil and resources.title == true
 end
 
-local function complete_finish_pipeline()
-    close_checkpoint(true)
-    state.scraping = false
-    if dashboard_server_running then write_dashboard_state({finished = true}) end
-    scraping_window.visible = false
-    state.log = {}
-    local scraping_log = scraping_window ^ "scraping_log"
-    if scraping_log then scraping_log.text = "" end
-    state.run_status = "finished"
-    metrics:report("finished")
-    show_info_window("Finished scraping", summary_text("finished"))
-    log_run_summary("finished")
-end
-
 local function finish_pipeline()
     -- Lote final parcial: o resumo e o fechamento do checkpoint esperam as
     -- confirmações correlacionadas do publicador.
-    settle_publication("finish", complete_finish_pipeline)
+    settle_publication("finish", complete_scrape)
 end
 
 local function pump_pipeline()
@@ -1682,12 +1708,14 @@ local function update_state(t)
         end
         state.progress_dirty = true
         note_platform(entry.input_folder)
+        local interrupted = t.category == "infrastructure" or t.category == "rate_limit"
+            or t.category == "transient" or t.outcome == "cancelled"
         if state.checkpoint then
             if t.phase == "fetch" and t.outcome == "success" and state.pipeline then
                 -- accept_terminal já rebaixou um fetch sem cache persistido verificado.
                 state.checkpoint:cache_ready(entry.source_path)
             elseif t.outcome ~= "success" then
-                state.checkpoint:phase(entry.source_path, t.outcome == "failed" and "failed" or "pending")
+                state.checkpoint:phase(entry.source_path, t.outcome == "failed" and not interrupted and "failed" or "pending")
             end
         end
         -- Uma falha pode encerrar o trabalho de uma plataforma com lote parcial.
@@ -1700,8 +1728,7 @@ local function update_state(t)
         else
             state.completed_sources[t.source_path] = true
         end
-        if t.category == "infrastructure" or t.category == "rate_limit" or t.category == "transient"
-            or t.outcome == "cancelled" then
+        if interrupted then
             halt_scraping(t.error or "Scrape stopped")
             return
         end
@@ -1758,25 +1785,10 @@ local function update_state(t)
         if t.log then
             local current, total = t.log:match("#(%d+)/(%d+)")
             if current and total then
-                -- Só alimenta o ETA; os contadores vêm do ledger, não do log.
-                local ui_eta_label = scraping_window ^ "eta_label"
-                if ui_eta_label and state.phase_start_time then
-                    local elapsed = love.timer.getTime() - state.phase_start_time
-                    local current_num = tonumber(current)
-                    local total_num = tonumber(total)
-                    local eta = math.huge
-                    if current_num > 0 and elapsed > 0 then
-                        local speed = current_num / elapsed
-                        eta = (total_num - current_num) / speed
-                    end
-                    ui_eta_label.text = string.format("Phase: Fetching  |  Elapsed: %s  |  ETA: %s", format_time(elapsed), format_time(eta))
-                    dashboard_eta = format_time(eta)
-                    dashboard_elapsed = format_time(elapsed)
-                end
-
                 dashboard_fetch_progress = current .. "/" .. total
             end
-        end        -- Check if a platform fetch just started
+        end
+        -- Check if a platform fetch just started
         if t.platform_started then
             local ui_platform = scraping_window ^ "platform"
             if ui_platform then
@@ -1875,50 +1887,10 @@ local function update_state(t)
 
             state.progress_dirty = true
 
-            local ui_eta_label = scraping_window ^ "eta_label"
-            if ui_eta_label and state.phase_start_time then
-                local elapsed = love.timer.getTime() - state.phase_start_time
-                local done_tasks = state.total - state.tasks
-                local eta = math.huge
-                if done_tasks > 0 and elapsed > 0 then
-                    local speed = done_tasks / elapsed
-                    eta = state.tasks / speed
-                end
-                ui_eta_label.text = string.format("Phase: Generating  |  Elapsed: %s  |  ETA: %s", format_time(elapsed), format_time(eta))
-                dashboard_eta = format_time(eta)
-                dashboard_elapsed = format_time(elapsed)
-            end
-
             -- Check if finished
             if state.scraping and state.tasks == 0 and not state.pipeline and not publication_busy() then
                 -- Lote final parcial: publica o restante e espera as confirmações.
-                settle_publication("finish", function()
-                close_checkpoint(true)
-                local grand_total = state.total
-                log.write(string.format("Finished scraping %d games. %d failed or skipped", grand_total,
-                    #state.failed_tasks))
-
-                -- Clear state
-                state.scraping = false
-
-                -- Notify dashboard of completion
-                if dashboard_server_running then
-                    write_dashboard_state({ finished = true })
-                end
-
-                scraping_window.visible = false
-                state.log = {}
-                -- Clear log
-                local scraping_log = scraping_window ^ "scraping_log"
-                if scraping_log then
-                    scraping_log.text = ""
-                end
-                -- Show success message
-                state.run_status = "finished"
-                metrics:report("finished")
-                show_info_window("Finished scraping", summary_text("finished"))
-                log_run_summary("finished")
-                end)
+                settle_publication("finish", complete_scrape)
             end
         end
     end
@@ -1966,6 +1938,18 @@ end
 local function answer_recovery(action)
     local prompt = recovery_prompt
     if not prompt then return false end
+    if prompt.kind == "retry" then
+        if action == "a" then
+            recovery_prompt = nil
+            scrape_platforms("resume", false, prompt.sources)
+        elseif action == "b" then
+            recovery_prompt = nil
+            sound.play("nav_back")
+            close_checkpoint(true)
+            show_info_window("Finished scraping", prompt.summary)
+        end
+        return true
+    end
     local choice
     if action == "a" then
         choice = prompt.default
@@ -1998,13 +1982,19 @@ local function draw_recovery_popup()
     local s = _G.scale
 
     local title, msg, buttons
-    if prompt.kind == "resume" then
+    if prompt.kind == "retry" then
+        title = "Retry failed items?"
+        local count = 0
+        for _ in pairs(prompt.sources) do count = count + 1 end
+        msg = string.format("%d ROMs ended in failure. Retry these ROMs?", count)
+        buttons = {{button_a_icon, "Retry"}, {button_b_icon, "Finish"}}
+    elseif prompt.kind == "resume" then
         title = "Interrupted job found"
         local where = (prompt.platform_count or 0) > 0 and (prompt.platform_index or 0) > 0
             and string.format(" at platform %d of %d (%s)", prompt.platform_index, prompt.platform_count,
                 tostring(prompt.platform_name)) or ""
         msg = string.format("A previous scrape stopped%s with %d ROMs completed.\n"
-            .. "Resume skips ROMs whose published artwork is still present and unchanged in size.", where, prompt.rows or 0)
+            .. "Resume skips verified artwork and leaves failed ROMs for the retry prompt.", where, prompt.rows or 0)
         buttons = {{button_a_icon, "Resume"}, {button_x_icon, "Start fresh"}, {button_b_icon, "Cancel"}}
     else
         title = "Previous job is incompatible"
@@ -2358,7 +2348,7 @@ function main:load()
         max_width = info_width
     } + label {
         id = "eta_label",
-        text = "Phase: Pending | Elapsed: 00:00 | ETA: Calculating...",
+        text = "Phase: Pending | Elapsed: 00:00 | ETA: Waiting for results",
         icon = "timer",
         max_width = info_width
     } + progress { 
@@ -2818,7 +2808,7 @@ function main:update(dt)
     end
     -- If a preview was scheduled and the user paused, generate it now
     if scheduled_preview_at and love.timer.getTime() >= scheduled_preview_at
-        and not (state.pipeline and state.scraping) and not prep_ctl:busy() then
+        and not skyscraper.bulk_active() and not prep_ctl:busy() then
         -- Ensure we're still on the same template that was scheduled
         if scheduled_template_index == current_template then
             generate_preview_now()
@@ -2865,17 +2855,6 @@ function main:update(dt)
         dashboard_write_timer = dashboard_write_timer + dt
         if dashboard_write_timer >= 0.5 then
             dashboard_write_timer = 0
-            if state.phase_start_time then
-                local elapsed_secs = love.timer.getTime() - state.phase_start_time
-                dashboard_elapsed = format_time(elapsed_secs)
-                if scraping_window then
-                    local ui_eta_label = scraping_window ^ "eta_label"
-                    if ui_eta_label then
-                        local phase_name = state.fetch_phase and "Fetching" or "Generating"
-                        ui_eta_label.text = string.format("Phase: %s  |  Elapsed: %s  |  ETA: %s", phase_name, dashboard_elapsed, dashboard_eta)
-                    end
-                end
-            end
             metrics:measure("dashboard_write", write_dashboard_state)
         end
     end
